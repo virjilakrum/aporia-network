@@ -1,0 +1,4 @@
+core/target/
+network/network
+*.test
+.DS_Store
