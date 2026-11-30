@@ -3,13 +3,14 @@ package p2p
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/aporia-zero/network/pkg/types"
-	"github.com/libp2p/go-libp2p-core/crypto"
-	"github.com/libp2p/go-libp2p-core/peer"
-	"github.com/libp2p/go-libp2p-core/protocol"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,7 +201,10 @@ func TestProtocolHandling(t *testing.T) {
 	require.NoError(t, err)
 	defer stream.Close()
 
-	err = writeMessage(stream, testMsg)
+	data, err := json.Marshal(testMsg)
+	require.NoError(t, err)
+
+	err = writeMessage(stream, data)
 	require.NoError(t, err)
 
 	// Verify message reception
@@ -219,7 +223,7 @@ func TestPeerManagement(t *testing.T) {
 
 	// Test max peers limit
 	for i := 0; i < node.config.MaxPeers+1; i++ {
-		peer := createTestNode(t)
+		peer, _ := createTestNode(t)
 		require.NoError(t, peer.Start())
 		defer peer.Stop()
 

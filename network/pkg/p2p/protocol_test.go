@@ -9,8 +9,9 @@ import (
 
 	"github.com/aporia-zero/network/pkg/types"
 	"github.com/libp2p/go-libp2p"
-	"github.com/libp2p/go-libp2p-core/host"
-	"github.com/libp2p/go-libp2p-core/protocol"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -61,9 +62,9 @@ func TestProtocolCommunication(t *testing.T) {
 
 	// Connect hosts
 	addr := host2.Addrs()[0]
-	peer := host2.ID()
+	pid := host2.ID()
 	host1.Connect(context.Background(), peer.AddrInfo{
-		ID:    peer,
+		ID:    pid,
 		Addrs: []multiaddr.Multiaddr{addr},
 	})
 
@@ -174,9 +175,9 @@ func TestProtocolStreamHandling(t *testing.T) {
 
 	// Connect hosts
 	addr := host2.Addrs()[0]
-	peer := host2.ID()
+	pid := host2.ID()
 	host1.Connect(context.Background(), peer.AddrInfo{
-		ID:    peer,
+		ID:    pid,
 		Addrs: []multiaddr.Multiaddr{addr},
 	})
 

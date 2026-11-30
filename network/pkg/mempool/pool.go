@@ -334,7 +334,12 @@ func (p *TransactionPool) processPendingTransaction(tx *types.Transaction) {
 func (p *TransactionPool) GetStatus() PoolStatus {
 	p.status.mu.RLock()
 	defer p.status.mu.RUnlock()
-	return *p.status
+	return PoolStatus{
+		CurrentSize:   p.status.CurrentSize,
+		PendingCount:  p.status.PendingCount,
+		RejectedCount: p.status.RejectedCount,
+		ExpiredCount:  p.status.ExpiredCount,
+	}
 }
 
 // GetTransactionsByAddress returns all transactions for an address

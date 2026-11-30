@@ -5,10 +5,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/libp2p/go-libp2p-core/host"
-	"github.com/libp2p/go-libp2p-core/peer"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/discovery/mdns"
+	drouting "github.com/libp2p/go-libp2p/p2p/discovery/routing"
 	"github.com/multiformats/go-multiaddr"
 	"go.uber.org/zap"
 )
@@ -165,6 +166,10 @@ func (d *DiscoveryService) connectToBootstrapPeer(addr string) error {
 }
 
 func (d *DiscoveryService) discoveryLoop() {
+	if d.config.DiscoveryInterval <= 0 {
+		return
+	}
+
 	ticker := time.NewTicker(d.config.DiscoveryInterval)
 	defer ticker.Stop()
 
@@ -181,7 +186,7 @@ func (d *DiscoveryService) discoveryLoop() {
 }
 
 func (d *DiscoveryService) findPeersViaDHT() {
-	peers, err := d.dht.FindPeers(d.ctx, "aporia-zero")
+	peers, err := drouting.NewRoutingDiscovery(d.dht).FindPeers(d.ctx, "aporia-zero")
 	if err != nil {
 		d.logger.Error("DHT peer discovery failed", zap.Error(err))
 		return

@@ -1,17 +1,18 @@
 package types
 
 import (
-	"crypto/ecdsa"
 	"encoding/hex"
 	"fmt"
 	"time"
+
+	"github.com/libp2p/go-libp2p/core/crypto"
 )
 
 // NetworkConfig represents network configuration
 type NetworkConfig struct {
 	// Node identity
 	NodeID     string
-	PrivateKey *ecdsa.PrivateKey
+	PrivateKey crypto.PrivKey
 
 	// Network parameters
 	ListenAddresses []string
@@ -40,9 +41,29 @@ type Peer struct {
 	Capabilities []string
 }
 
+type Hash [32]byte
+
+func (h Hash) String() string {
+	return hex.EncodeToString(h[:])
+}
+
+type NodeInfo struct {
+	ID         string   `json:"id"`
+	Addresses  []string `json:"addresses"`
+	PeerCount  int      `json:"peer_count"`
+	ProtocolID string   `json:"protocol_id"`
+	Version    string   `json:"version"`
+}
+
+type Account struct {
+	ID      string
+	Nonce   uint64
+	Balance uint64
+}
+
 // Transaction represents a network transaction
 type Transaction struct {
-	Hash             [32]byte
+	Hash             Hash
 	From             [20]byte
 	To               [20]byte
 	Value            uint64
@@ -50,6 +71,8 @@ type Transaction struct {
 	Data             []byte
 	Signature        []byte
 	ComputationProof []byte
+	Timestamp        int64
+	GasPrice         uint64
 }
 
 // Block represents a network block
@@ -125,9 +148,13 @@ type BlockValidationResult struct {
 }
 
 // Helper methods for Transaction
-func (tx *Transaction) Hash() [32]byte {
+func (tx *Transaction) CalculateHash() [32]byte {
 	// Implement proper hashing logic
 	return [32]byte{}
+}
+
+func (tx *Transaction) Size() int64 {
+	return int64(len(tx.Data) + len(tx.Signature) + len(tx.ComputationProof))
 }
 
 func (tx *Transaction) Verify() bool {

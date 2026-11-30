@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/aporia-zero/network/pkg/types"
-	"github.com/libp2p/go-libp2p-core/host"
-	"github.com/libp2p/go-libp2p-core/network"
-	"github.com/libp2p/go-libp2p-core/protocol"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"go.uber.org/zap"
 )
 
@@ -130,7 +130,7 @@ func (pm *ProtocolManager) HandleMessage(ctx context.Context, msg types.Message)
 	pm.mu.RUnlock()
 
 	if !exists {
-		return fmt.Errorf("no handler for protocol: %s", msg.Type)
+		return fmt.Errorf("no handler for protocol: %d", msg.Type)
 	}
 
 	if err := handler(msg); err != nil {

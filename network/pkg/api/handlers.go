@@ -1,12 +1,15 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/aporia-zero/network/pkg/types"
 	"github.com/gin-gonic/gin"
 )
+
+var ErrTxNotFound = errors.New("transaction not found")
 
 // Node handlers
 func (s *APIServer) handleGetNodeInfo(c *gin.Context) {
@@ -55,7 +58,7 @@ func (s *APIServer) handleSubmitTransaction(c *gin.Context) {
 		return
 	}
 
-	if err := s.services.TxService.SubmitTransaction(&tx); err != nil {
+	if err := s.services.TransactionService.SubmitTransaction(&tx); err != nil {
 		errorResponse(c, http.StatusInternalServerError, err)
 		return
 	}
@@ -68,7 +71,7 @@ func (s *APIServer) handleSubmitTransaction(c *gin.Context) {
 
 func (s *APIServer) handleGetTransaction(c *gin.Context) {
 	hash := c.Param("hash")
-	tx, err := s.services.TxService.GetTransaction(hash)
+	tx, err := s.services.TransactionService.GetTransaction(hash)
 	if err != nil {
 		errorResponse(c, http.StatusNotFound, err)
 		return
@@ -78,7 +81,7 @@ func (s *APIServer) handleGetTransaction(c *gin.Context) {
 }
 
 func (s *APIServer) handleGetPendingTransactions(c *gin.Context) {
-	txs, err := s.services.TxService.GetPendingTransactions()
+	txs, err := s.services.TransactionService.GetPendingTransactions()
 	if err != nil {
 		errorResponse(c, http.StatusInternalServerError, err)
 		return
@@ -89,7 +92,7 @@ func (s *APIServer) handleGetPendingTransactions(c *gin.Context) {
 
 func (s *APIServer) handleGetTransactionStatus(c *gin.Context) {
 	hash := c.Param("hash")
-	status, err := s.services.TxService.GetTransactionStatus(hash)
+	status, err := s.services.TransactionService.GetTransactionStatus(hash)
 	if err != nil {
 		errorResponse(c, http.StatusNotFound, err)
 		return
@@ -218,3 +221,9 @@ func collectMetrics() map[string]interface{} {
 		"network":          networkMetrics(),
 	}
 }
+
+func uptimeMetrics() interface{}          { return nil }
+func memoryMetrics() interface{}          { return nil }
+func goroutineMetrics() interface{}       { return nil }
+func transactionPoolMetrics() interface{} { return nil }
+func networkMetrics() interface{}         { return nil }
