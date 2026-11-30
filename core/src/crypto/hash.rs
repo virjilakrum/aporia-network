@@ -1,5 +1,5 @@
 use super::CryptoError;
-use ark_ff::Field;
+use ark_ff::PrimeField;
 use sha3::{Sha3_256, Sha3_512, Digest};
 use blake2::{Blake2b512, Blake2s256};
 
@@ -42,7 +42,7 @@ pub trait HashFunction {
     fn hash(&self, data: &[u8]) -> Result<Vec<u8>, CryptoError>;
     
     /// Hash to field element
-    fn hash_to_field<F: Field>(&self, data: &[u8]) -> Result<F, CryptoError>;
+    fn hash_to_field<F: PrimeField>(&self, data: &[u8]) -> Result<F, CryptoError>;
 }
 
 /// Implementation of different hash functions
@@ -92,12 +92,10 @@ impl HashFunction for CryptoHash {
         Ok(hash)
     }
 
-    fn hash_to_field<F: Field>(&self, data: &[u8]) -> Result<F, CryptoError> {
+    fn hash_to_field<F: PrimeField>(&self, data: &[u8]) -> Result<F, CryptoError> {
         let hash = self.hash(data)?;
-        
-        F::from_random_bytes(&hash).ok_or_else(|| {
-            CryptoError::HashError("Failed to convert hash to field element".to_string())
-        })
+
+        Ok(F::from_le_bytes_mod_order(&hash))
     }
 }
 
@@ -135,6 +133,7 @@ impl MerkleHash {
 mod tests {
     use super::*;
     use ark_bls12_381::Fr;
+    use ark_ff::Zero;
 
     #[test]
     fn test_hash_functions() {

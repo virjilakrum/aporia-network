@@ -4,11 +4,12 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-# Zero-knowledge proof libraries
+# Elliptic curve and field arithmetic
 ark-ff = "0.4.0"
 ark-ec = "0.4.0"
 ark-bls12-381 = "0.4.0"
-ark-groth16 = "0.4.0"
+ark-serialize = "0.4.0"
+ark-std = "0.4.0"
 
 # Cryptography
 sha3 = "0.10.0"

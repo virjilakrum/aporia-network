@@ -1,8 +1,9 @@
 use super::{AccountId, StateError};
 use crate::crypto::signature::{Signature, SignatureScheme};
-use ark_ec::PairingEngine;
-use ark_ff::Field;
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use ark_ec::pairing::Pairing;
+use ark_ff::PrimeField;
+use ark_serialize::CanonicalSerialize;
+use sha3::Digest;
 use std::collections::HashMap;
 
 /// Transaction types
@@ -22,7 +23,7 @@ pub enum TransactionType {
 
 /// Transaction data
 #[derive(Clone, Debug)]
-pub struct Transaction<E: PairingEngine> {
+pub struct Transaction<E: Pairing> {
     /// Transaction type
     pub tx_type: TransactionType,
     
@@ -54,7 +55,7 @@ pub struct Transaction<E: PairingEngine> {
     pub computation_proof: Option<Vec<u8>>,
 }
 
-impl<E: PairingEngine> Transaction<E> {
+impl<E: Pairing> Transaction<E> {
     /// Create new transaction
     pub fn new(
         tx_type: TransactionType,
@@ -79,7 +80,7 @@ impl<E: PairingEngine> Transaction<E> {
     }
 
     /// Sign transaction
-    pub fn sign(&mut self, signature_scheme: &SignatureScheme<E>, private_key: &E::Fr) -> Result<(), StateError> {
+    pub fn sign(&mut self, signature_scheme: &SignatureScheme<E>, private_key: &E::ScalarField) -> Result<(), StateError> {
         let message = self.encode_for_signing()?;
         let signature = signature_scheme.sign(&message, private_key)
             .map_err(|e| StateError::ValidationError(e.to_string()))?;
@@ -89,7 +90,7 @@ impl<E: PairingEngine> Transaction<E> {
     }
 
     /// Verify transaction signature
-    pub fn verify_signature(&self, public_key: &E::G1Projective) -> Result<bool, StateError> {
+    pub fn verify_signature(&self, public_key: &E::G1) -> Result<bool, StateError> {
         let signature = self.signature.as_ref()
             .ok_or_else(|| StateError::ValidationError("Missing signature".to_string()))?;
         
@@ -117,14 +118,13 @@ impl<E: PairingEngine> Transaction<E> {
     }
 
     /// Calculate transaction hash
-    pub fn hash(&self) -> Result<E::Fr, StateError> {
+    pub fn hash(&self) -> Result<E::ScalarField, StateError> {
         let encoded = self.encode_for_signing()?;
         let mut hasher = sha3::Sha3_256::new();
         hasher.update(&encoded);
         let hash = hasher.finalize();
-        
-        E::Fr::from_random_bytes(&hash)
-            .ok_or_else(|| StateError::ValidationError("Failed to generate hash".to_string()))
+
+        Ok(E::ScalarField::from_le_bytes_mod_order(&hash))
     }
 
     /// Encode transaction for signing
@@ -132,34 +132,34 @@ impl<E: PairingEngine> Transaction<E> {
         let mut bytes = Vec::new();
         
         // Encode transaction type
-        (self.tx_type.clone() as u8).serialize(&mut bytes)
+        (self.tx_type.clone() as u8).serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
         
         // Encode basic fields
-        self.nonce.serialize(&mut bytes)
+        self.nonce.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        self.from.0.serialize(&mut bytes)
+        self.from.0.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
         
         // Encode optional receiver
         if let Some(to) = &self.to {
-            true.serialize(&mut bytes)
+            true.serialize_compressed(&mut bytes)
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
-            to.0.serialize(&mut bytes)
+            to.0.serialize_compressed(&mut bytes)
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
         } else {
-            false.serialize(&mut bytes)
+            false.serialize_compressed(&mut bytes)
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
         }
         
         // Encode remaining fields
-        self.value.serialize(&mut bytes)
+        self.value.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        self.gas_price.serialize(&mut bytes)
+        self.gas_price.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        self.gas_limit.serialize(&mut bytes)
+        self.gas_limit.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        self.data.serialize(&mut bytes)
+        self.data.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
         
         Ok(bytes)
@@ -168,9 +168,9 @@ impl<E: PairingEngine> Transaction<E> {
 
 /// Transaction receipt
 #[derive(Clone, Debug)]
-pub struct TransactionReceipt<E: PairingEngine> {
+pub struct TransactionReceipt<E: Pairing> {
     /// Transaction hash
-    pub hash: E::Fr,
+    pub hash: E::ScalarField,
     
     /// Block number
     pub block_number: u64,
@@ -188,17 +188,17 @@ pub struct TransactionReceipt<E: PairingEngine> {
     pub logs: Vec<Log<E>>,
     
     /// State changes
-    pub state_changes: HashMap<AccountId, E::Fr>,
+    pub state_changes: HashMap<AccountId, E::ScalarField>,
 }
 
 /// Log entry
 #[derive(Clone, Debug)]
-pub struct Log<E: PairingEngine> {
+pub struct Log<E: Pairing> {
     /// Contract address
     pub address: AccountId,
     
     /// Topics
-    pub topics: Vec<E::Fr>,
+    pub topics: Vec<E::ScalarField>,
     
     /// Log data
     pub data: Vec<u8>,
@@ -208,6 +208,9 @@ pub struct Log<E: PairingEngine> {
 mod tests {
     use super::*;
     use ark_bls12_381::Bls12_381;
+    use ark_ec::Group;
+    use ark_ff::PrimeField;
+    use ark_std::UniformRand;
     use rand::thread_rng;
 
     #[test]
@@ -232,7 +235,7 @@ mod tests {
     fn test_transaction_signing() {
         let signature_scheme = SignatureScheme::new(128).unwrap();
         let mut rng = thread_rng();
-        let private_key = Bls12_381::Fr::rand(&mut rng);
+        let private_key = ark_bls12_381::Fr::rand(&mut rng);
         
         let from = AccountId(vec![1, 2, 3]);
         let mut tx = Transaction::<Bls12_381>::new(
@@ -252,9 +255,9 @@ mod tests {
     fn test_transaction_verification() {
         let signature_scheme = SignatureScheme::new(128).unwrap();
         let mut rng = thread_rng();
-        let private_key = Bls12_381::Fr::rand(&mut rng);
-        let g = Bls12_381::G1Projective::prime_subgroup_generator();
-        let public_key = g.mul(private_key.into_repr());
+        let private_key = ark_bls12_381::Fr::rand(&mut rng);
+        let g = ark_bls12_381::G1Projective::generator();
+        let public_key = g.mul_bigint(private_key.into_bigint());
         
         let from = AccountId(vec![1, 2, 3]);
         let mut tx = Transaction::<Bls12_381>::new(

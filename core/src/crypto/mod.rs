@@ -1,10 +1,8 @@
-use ark_ec::PairingEngine;
-use ark_ff::Field;
+use ark_ec::pairing::Pairing;
 use std::error::Error;
 
 pub mod hash;
 pub mod keys;
-pub mod zk;
 pub mod signature;
 pub mod encryption;
 pub mod utils;
@@ -36,7 +34,7 @@ impl Error for CryptoError {}
 
 /// Cryptographic parameters for the system
 #[derive(Clone)]
-pub struct CryptoParams<E: PairingEngine> {
+pub struct CryptoParams<E: Pairing> {
     /// Security parameter
     pub security_level: usize,
     
@@ -45,12 +43,9 @@ pub struct CryptoParams<E: PairingEngine> {
     
     /// Hash function configuration
     pub hash_config: hash::HashConfig,
-    
-    /// Zero-knowledge proof parameters
-    pub zk_params: zk::ZKParams<E>,
 }
 
-impl<E: PairingEngine> CryptoParams<E> {
+impl<E: Pairing> CryptoParams<E> {
     pub fn new(security_level: usize) -> Result<Self, CryptoError> {
         if security_level < 128 {
             return Err(CryptoError::ParameterError(
@@ -62,13 +57,12 @@ impl<E: PairingEngine> CryptoParams<E> {
             security_level,
             _engine: std::marker::PhantomData,
             hash_config: hash::HashConfig::new(security_level),
-            zk_params: zk::ZKParams::setup(security_level)?,
         })
     }
 }
 
 /// Initialize cryptographic subsystem
-pub fn init<E: PairingEngine>(security_level: usize) -> Result<CryptoParams<E>, CryptoError> {
+pub fn init<E: Pairing>(security_level: usize) -> Result<CryptoParams<E>, CryptoError> {
     CryptoParams::new(security_level)
 }
 

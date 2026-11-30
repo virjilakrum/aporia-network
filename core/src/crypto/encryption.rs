@@ -1,16 +1,21 @@
 use super::CryptoError;
-use ark_ec::PairingEngine;
-use ark_ff::Field;
+use ark_ec::pairing::Pairing;
+use ark_ec::Group;
+use ark_ff::PrimeField;
+use ark_std::UniformRand;
 use rand::Rng;
 use sha3::{Sha3_256, Digest};
+use std::marker::PhantomData;
 
 /// Encryption scheme for secure data storage and transmission
-pub struct EncryptionScheme<E: PairingEngine> {
+pub struct EncryptionScheme<E: Pairing> {
     /// Security parameter
     security_level: usize,
-    
+
     /// Symmetric key size in bytes
     key_size: usize,
+
+    _engine: PhantomData<E>,
 }
 
 /// Encrypted data structure
@@ -26,7 +31,7 @@ pub struct EncryptedData {
     pub tag: Vec<u8>,
 }
 
-impl<E: PairingEngine> EncryptionScheme<E> {
+impl<E: Pairing> EncryptionScheme<E> {
     /// Create new encryption scheme
     pub fn new(security_level: usize) -> Result<Self, CryptoError> {
         if security_level < 128 {
@@ -39,6 +44,7 @@ impl<E: PairingEngine> EncryptionScheme<E> {
         Ok(Self {
             security_level,
             key_size,
+            _engine: PhantomData,
         })
     }
 
@@ -68,9 +74,9 @@ impl<E: PairingEngine> EncryptionScheme<E> {
 
         // Encrypt data using AES-GCM
         let ciphertext = self.aes_encrypt(data, &derived_key, &iv)?;
-        
+
         // Generate authentication tag
-        let tag = self.generate_tag(data, &derived_key)?;
+        let tag = self.generate_tag(&ciphertext, &derived_key)?;
 
         Ok(EncryptedData {
             iv,
@@ -134,16 +140,16 @@ fn generate_tag(&self, data: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError> 
 /// Homomorphic encryption for specific operations
 pub fn homomorphic_encrypt<R: Rng>(
     &self,
-    value: E::Fr,
-    public_key: &E::G1Projective,
+    value: E::ScalarField,
+    public_key: &E::G1,
     rng: &mut R,
-) -> Result<(E::G1Projective, E::G1Projective), CryptoError> {
-    let r = E::Fr::rand(rng);
-    let g = E::G1Projective::prime_subgroup_generator();
+) -> Result<(E::G1, E::G1), CryptoError> {
+    let r = E::ScalarField::rand(rng);
+    let g = E::G1::generator();
     
     // (g^r, h^r · g^m)
-    let c1 = g.mul(r.into_repr());
-    let c2 = public_key.mul(r.into_repr()) + g.mul(value.into_repr());
+    let c1 = g.mul_bigint(r.into_bigint());
+    let c2 = public_key.mul_bigint(r.into_bigint()) + g.mul_bigint(value.into_bigint());
     
     Ok((c1, c2))
 }
@@ -153,6 +159,7 @@ pub fn homomorphic_encrypt<R: Rng>(
 mod tests {
 use super::*;
 use ark_bls12_381::{Bls12_381, Fr};
+use ark_ec::CurveGroup;
 use rand::thread_rng;
 
 #[test]
@@ -190,13 +197,13 @@ fn test_homomorphic_encryption() {
     let mut rng = thread_rng();
     
     let secret = Fr::rand(&mut rng);
-    let g = Bls12_381::G1Projective::prime_subgroup_generator();
-    let public_key = g.mul(secret.into_repr());
+    let g = ark_bls12_381::G1Projective::generator();
+    let public_key = g.mul_bigint(secret.into_bigint());
     
     let value = Fr::from(42u32);
     let (c1, c2) = scheme.homomorphic_encrypt(value, &public_key, &mut rng).unwrap();
     
-    assert!(c1.is_in_correct_subgroup_assuming_on_curve());
-    assert!(c2.is_in_correct_subgroup_assuming_on_curve());
+    assert!(c1.into_affine().is_in_correct_subgroup_assuming_on_curve());
+    assert!(c2.into_affine().is_in_correct_subgroup_assuming_on_curve());
 }
 }

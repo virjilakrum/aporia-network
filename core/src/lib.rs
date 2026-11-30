@@ -1,12 +1,9 @@
 pub mod consensus;
 pub mod crypto;
-pub mod proofs;
 pub mod state;
 
-use ark_ff::Field;
-use ark_ec::{PairingEngine, ProjectiveCurve};
+use ark_ec::pairing::Pairing;
 
-/// Core protocol configuration
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
     pub network_id: u64,
@@ -15,14 +12,13 @@ pub struct CoreConfig {
     pub max_validators: usize,
 }
 
-/// Main protocol state
-pub struct Protocol<E: PairingEngine> {
+pub struct Protocol<E: Pairing> {
     config: CoreConfig,
     state: state::State<E>,
     consensus: consensus::Consensus<E>,
 }
 
-impl<E: PairingEngine> Protocol<E> {
+impl<E: Pairing> Protocol<E> {
     pub fn new(config: CoreConfig) -> Self {
         Self {
             state: state::State::new(),
@@ -32,16 +28,20 @@ impl<E: PairingEngine> Protocol<E> {
     }
 
     pub fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        // Initialize protocol components
         self.state.initialize()?;
         self.consensus.initialize(&self.config)?;
         Ok(())
+    }
+
+    pub fn config(&self) -> &CoreConfig {
+        &self.config
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ark_bls12_381::Bls12_381;
 
     #[test]
     fn test_protocol_initialization() {
@@ -52,7 +52,7 @@ mod tests {
             max_validators: 100,
         };
 
-        let mut protocol = Protocol::new(config);
+        let mut protocol = Protocol::<Bls12_381>::new(config);
         assert!(protocol.initialize().is_ok());
     }
 }
