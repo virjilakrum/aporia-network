@@ -79,6 +79,8 @@ type Config struct {
 	Quotas       []uint32
 	MaxPending   int
 	MaxBlocked   int
+
+	BlacklistsPerBlock int
 }
 
 var (
@@ -107,6 +109,7 @@ type Stats struct {
 	Pending   int
 	Committed int
 	Blocked   int
+	Bad       int
 	Slashed   int
 	Overflows uint64
 }
@@ -122,12 +125,13 @@ type Registry struct {
 	spends     map[Element]TxHash
 	committed  map[key]entry
 	blocked    map[key]struct{}
+	bad        map[key]struct{}
 	slashed    map[Element]uint64
 	overflows  uint64
 }
 
 func NewRegistry(cfg Config, nextHeight uint64) (*Registry, error) {
-	if cfg.EpochHeights == 0 || cfg.BlockCap < 1 || cfg.MaxPending < 1 || len(cfg.Quotas) == 0 {
+	if cfg.EpochHeights == 0 || cfg.BlockCap < 1 || cfg.MaxPending < 1 || cfg.BlacklistsPerBlock < 1 || len(cfg.Quotas) == 0 {
 		return nil, ErrConfig
 	}
 	for _, quota := range cfg.Quotas {
@@ -145,6 +149,7 @@ func NewRegistry(cfg Config, nextHeight uint64) (*Registry, error) {
 		spends:     make(map[Element]TxHash),
 		committed:  make(map[key]entry),
 		blocked:    make(map[key]struct{}),
+		bad:        make(map[key]struct{}),
 		slashed:    make(map[Element]uint64),
 	}, nil
 }
@@ -165,7 +170,11 @@ func (r *Registry) Commit(s Signal, take func() bool) (Status, *Evidence) {
 	status, prior := r.screenLocked(s)
 	switch {
 	case status == DoubleSignal:
-		return DoubleSignal, r.slashLocked(s, prior)
+		a0, evidence := r.convictLocked(s, prior, true)
+		if evidence != nil {
+			r.blacklistLocked(a0, r.cfg.Quotas[s.Tier])
+		}
+		return DoubleSignal, evidence
 	case status != Fresh:
 		return status, nil
 	case len(r.pending) >= r.cfg.MaxPending:
@@ -184,7 +193,7 @@ func (r *Registry) Recheck(tx TxHash) bool {
 	if !ok {
 		return false
 	}
-	if _, blocked := r.blocked[k]; blocked || !r.acceptedLocked(k.epoch) {
+	if r.blockedLocked(k) || !r.acceptedLocked(k.epoch) {
 		r.releaseLocked(tx)
 		return false
 	}
@@ -217,13 +226,20 @@ func (r *Registry) CommitBlock(height uint64, signals []Signal) ([]Evidence, err
 		seen[k] = struct{}{}
 	}
 	var evidence []Evidence
+	blacklists := 0
 	for _, s := range signals {
 		k := key{s.Epoch, s.Nullifier}
 		included := entry{tier: s.Tier, x: s.X, y: s.Y, tx: s.Tx}
 		if own, ok := r.pending[k]; ok {
 			if own.x != s.X {
-				if ev := r.slashLocked(own.signal(k), included); ev != nil {
+				if a0, ev := r.convictLocked(own.signal(k), included, false); ev != nil {
 					evidence = append(evidence, *ev)
+					if blacklists < r.cfg.BlacklistsPerBlock {
+						blacklists++
+						r.blacklistLocked(a0, r.cfg.Quotas[own.tier])
+					} else {
+						r.overflows++
+					}
 				}
 			}
 			r.releaseLocked(own.tx)
@@ -247,6 +263,7 @@ func (r *Registry) Stats() Stats {
 		Pending:   len(r.pending),
 		Committed: len(r.committed),
 		Blocked:   len(r.blocked),
+		Bad:       len(r.bad),
 		Slashed:   len(r.slashed),
 		Overflows: r.overflows,
 	}
@@ -278,7 +295,7 @@ func (r *Registry) screenLocked(s Signal) (Status, entry) {
 		return StaleEpoch, entry{}
 	}
 	k := key{s.Epoch, s.Nullifier}
-	if _, ok := r.blocked[k]; ok {
+	if r.blockedLocked(k) {
 		return Blocked, entry{}
 	}
 	if prior, ok := r.committed[k]; ok {
@@ -296,6 +313,12 @@ func (r *Registry) screenLocked(s Signal) (Status, entry) {
 		}
 	}
 	return Fresh, entry{}
+}
+
+func (r *Registry) blockedLocked(k key) bool {
+	_, listed := r.blocked[k]
+	_, bad := r.bad[k]
+	return listed || bad
 }
 
 func (r *Registry) conflictLocked(prior entry, s Signal) Status {
@@ -359,6 +382,11 @@ func (r *Registry) pruneLocked() {
 			delete(r.blocked, k)
 		}
 	}
+	for k := range r.bad {
+		if r.expired(k.epoch) {
+			delete(r.bad, k)
+		}
+	}
 	for a0, detected := range r.slashed {
 		if r.expired(detected + 1) {
 			delete(r.slashed, a0)
@@ -370,52 +398,45 @@ func (r *Registry) expired(epoch uint64) bool {
 	return epoch < r.epoch && !r.acceptedLocked(epoch)
 }
 
-func (r *Registry) slashLocked(s Signal, prior entry) *Evidence {
+func (r *Registry) convictLocked(s Signal, prior entry, checkOpening bool) (Element, *Evidence) {
 	a0, ok := secret(prior, s)
 	if !ok {
-		return nil
+		return Element{}, nil
 	}
-	if _, slashed := r.slashed[a0]; slashed {
-		return nil
+	if _, recorded := r.slashed[a0]; recorded {
+		return Element{}, nil
 	}
-	bad := key{s.Epoch, s.Nullifier}
-	nullifiers := r.memberNullifiersLocked(a0, r.cfg.Quotas[s.Tier])
-	if !containsKey(nullifiers, bad) {
-		return nil
+	if checkOpening && !opens(a0, s.Epoch, s.Nullifier, r.cfg.Quotas[s.Tier]) {
+		return Element{}, nil
 	}
 	r.slashed[a0] = r.epoch
-	listed := r.blockLocked(bad)
-	for _, k := range nullifiers {
-		listed = listed && r.blockLocked(k)
-	}
-	if !listed {
-		r.overflows++
-	}
-	return &Evidence{Epoch: s.Epoch, Tier: s.Tier, Nullifier: s.Nullifier, A0: a0, Txs: [2]TxHash{prior.tx, s.Tx}}
+	r.bad[key{s.Epoch, s.Nullifier}] = struct{}{}
+	return a0, &Evidence{Epoch: s.Epoch, Tier: s.Tier, Nullifier: s.Nullifier, A0: a0, Txs: [2]TxHash{prior.tx, s.Tx}}
 }
 
-func (r *Registry) memberNullifiersLocked(a0 Element, quota uint32) []key {
+func opens(a0 Element, epoch uint64, nullifier Element, quota uint32) bool {
+	for j := uint32(0); j < quota; j++ {
+		if Nullifier(A1(a0, epoch, j)) == nullifier {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Registry) blacklistLocked(a0 Element, quota uint32) {
 	epochs := []uint64{r.epoch}
 	if r.epoch > 0 {
 		epochs = append(epochs, r.epoch-1)
 	}
 	epochs = append(epochs, r.epoch+1)
-	keys := make([]key, 0, len(epochs)*int(quota))
 	for _, epoch := range epochs {
 		for j := uint32(0); j < quota; j++ {
-			keys = append(keys, key{epoch, Nullifier(A1(a0, epoch, j))})
+			if !r.blockLocked(key{epoch, Nullifier(A1(a0, epoch, j))}) {
+				r.overflows++
+				return
+			}
 		}
 	}
-	return keys
-}
-
-func containsKey(keys []key, k key) bool {
-	for _, candidate := range keys {
-		if candidate == k {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *Registry) blockLocked(k key) bool {

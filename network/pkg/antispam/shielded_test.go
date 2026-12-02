@@ -25,7 +25,8 @@ func shareConfig() Config {
 	}
 	cfg.Registration = Share{Rate: 1, Burst: 4, Reserved: 1}
 	cfg.Withdrawal = Share{Rate: 1, Burst: 4, Reserved: 1}
-	cfg.ClaimsAndStaking = Share{Rate: 1, Burst: 4, Reserved: 1}
+	cfg.Claims = Share{Rate: 1, Burst: 4, Reserved: 1}
+	cfg.Staking = Share{Rate: 1, Burst: 4, Reserved: 1}
 	cfg.Conflicts = Share{Rate: 1, Burst: 4, Reserved: 0.5}
 	return cfg
 }
@@ -52,7 +53,7 @@ func fieldElement(t *testing.T, n int64) rln.Element {
 
 func testRegistry(t *testing.T) *rln.Registry {
 	t.Helper()
-	r, err := rln.NewRegistry(rln.Config{EpochHeights: 10, BlockCap: 4, Quotas: []uint32{3, 3, 3}, MaxPending: 16, MaxBlocked: 64}, 0)
+	r, err := rln.NewRegistry(rln.Config{EpochHeights: 10, BlockCap: 4, Quotas: []uint32{3, 3, 3}, MaxPending: 16, MaxBlocked: 64, BlacklistsPerBlock: 4}, 0)
 	if err != nil {
 		t.Fatalf("registry: %v", err)
 	}
@@ -115,11 +116,11 @@ func TestShieldedSharesAreIndependentOfOtherShares(t *testing.T) {
 	if admitted, _ := admitN(c, Request{IdentityID: "joiner", Known: true, Kind: KindRegistration}, 20); admitted != 4 {
 		t.Fatalf("registrations must keep their reserved share, got %d", admitted)
 	}
-	if admitted, _ := admitN(c, Request{IdentityID: "claimant", Known: true, Kind: KindClaim}, 2); admitted != 2 {
-		t.Fatalf("claims must keep their reserved share, got %d", admitted)
+	if admitted, _ := admitN(c, Request{IdentityID: "validator", Known: true, Kind: KindStaking}, 20); admitted != 4 {
+		t.Fatalf("staking must keep its reserved share, got %d", admitted)
 	}
-	if admitted, _ := admitN(c, Request{IdentityID: "validator", Known: true, Kind: KindStaking}, 20); admitted != 2 {
-		t.Fatalf("staking must draw the rest of the claims and staking share, got %d", admitted)
+	if admitted, _ := admitN(c, Request{IdentityID: "claimant", Known: true, Kind: KindClaim}, 20); admitted != 4 {
+		t.Fatalf("an exhausted staking share must not starve slashing claims, got %d", admitted)
 	}
 	if d := c.Admit(Request{IdentityID: "later", Known: true}); d != RejectGlobalFull {
 		t.Fatalf("reserved shares must not refill the transparent share, got %v", d)
@@ -159,11 +160,11 @@ func TestReservedSharesHoldUnderTrippedBreaker(t *testing.T) {
 			t.Fatalf("a tripped breaker must still shed unauthenticated kind %d, got %v", kind, d)
 		}
 	}
-	if admitted, _ := admitN(c, Request{IdentityID: "claimant", Known: true, Kind: KindClaim}, 2); admitted != 2 {
+	if admitted, _ := admitN(c, Request{IdentityID: "claimant", Known: true, Kind: KindClaim}, 20); admitted != 4 {
 		t.Fatalf("claims must be served under a tripped breaker, got %d", admitted)
 	}
-	if admitted, _ := admitN(c, Request{IdentityID: "validator", Known: true, Kind: KindStaking}, 20); admitted != 2 {
-		t.Fatalf("staking must be served under a tripped breaker from the claims and staking share, got %d", admitted)
+	if admitted, _ := admitN(c, Request{IdentityID: "validator", Known: true, Kind: KindStaking}, 20); admitted != 4 {
+		t.Fatalf("staking must be served under a tripped breaker from its own share, got %d", admitted)
 	}
 
 	clk.advance(2 * time.Second)

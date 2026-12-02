@@ -54,11 +54,12 @@ type Config struct {
 
 	MaxTrackedIdentities int
 
-	Tiers            []Share
-	Registration     Share
-	Withdrawal       Share
-	ClaimsAndStaking Share
-	Conflicts        Share
+	Tiers        []Share
+	Registration Share
+	Withdrawal   Share
+	Claims       Share
+	Staking      Share
+	Conflicts    Share
 }
 
 type Share struct {
@@ -86,10 +87,11 @@ func DefaultConfig() Config {
 			{Rate: 300, Burst: 1200, Reserved: 0.25},
 			{Rate: 200, Burst: 800, Reserved: 0.25},
 		},
-		Registration:     Share{Rate: 20, Burst: 80, Reserved: 1},
-		Withdrawal:       Share{Rate: 100, Burst: 400, Reserved: 1},
-		ClaimsAndStaking: Share{Rate: 20, Burst: 80, Reserved: 1},
-		Conflicts:        Share{Rate: 10, Burst: 40, Reserved: 1},
+		Registration: Share{Rate: 20, Burst: 80, Reserved: 1},
+		Withdrawal:   Share{Rate: 100, Burst: 400, Reserved: 1},
+		Claims:       Share{Rate: 20, Burst: 80, Reserved: 1},
+		Staking:      Share{Rate: 20, Burst: 80, Reserved: 1},
+		Conflicts:    Share{Rate: 10, Burst: 40, Reserved: 1},
 	}
 }
 
@@ -106,7 +108,8 @@ func (cfg Config) normalized() Config {
 	}
 	cfg.Registration = cfg.Registration.normalized()
 	cfg.Withdrawal = cfg.Withdrawal.normalized()
-	cfg.ClaimsAndStaking = cfg.ClaimsAndStaking.normalized()
+	cfg.Claims = cfg.Claims.normalized()
+	cfg.Staking = cfg.Staking.normalized()
 	cfg.Conflicts = cfg.Conflicts.normalized()
 	return cfg
 }
@@ -214,11 +217,12 @@ type Controller struct {
 	tripped           bool
 	registryAvailable bool
 
-	tiers            []shareBucket
-	registration     shareBucket
-	withdrawal       shareBucket
-	claimsAndStaking shareBucket
-	conflicts        shareBucket
+	tiers        []shareBucket
+	registration shareBucket
+	withdrawal   shareBucket
+	claims       shareBucket
+	staking      shareBucket
+	conflicts    shareBucket
 }
 
 func NewController(cfg Config, clock func() time.Time) *Controller {
@@ -242,7 +246,8 @@ func NewController(cfg Config, clock func() time.Time) *Controller {
 		tiers:             tiers,
 		registration:      newShareBucket(cfg.Registration, now),
 		withdrawal:        newShareBucket(cfg.Withdrawal, now),
-		claimsAndStaking:  newShareBucket(cfg.ClaimsAndStaking, now),
+		claims:            newShareBucket(cfg.Claims, now),
+		staking:           newShareBucket(cfg.Staking, now),
 		conflicts:         newShareBucket(cfg.Conflicts, now),
 	}
 }
@@ -371,8 +376,10 @@ func (c *Controller) kindShareLocked(k Kind) (*shareBucket, bool) {
 		return nil, true
 	case KindRegistration:
 		return &c.registration, true
-	case KindClaim, KindStaking:
-		return &c.claimsAndStaking, true
+	case KindClaim:
+		return &c.claims, true
+	case KindStaking:
+		return &c.staking, true
 	default:
 		return nil, false
 	}
