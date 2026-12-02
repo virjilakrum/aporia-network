@@ -1,187 +1,304 @@
-# Aporia Zero, protocol theory
+# Aporia Zero, protocol theory (v2)
 
-Status: theory in revision. This document develops the Aporia Zero protocol from the claims in README.md into a specification with an explicit system model, threat model, consensus arguments, a fee free anti spam and incentive mechanism, a privacy definition with the exact statement the zero knowledge proofs establish, and a list of open problems. Where the current code (commit history through 8da4828) diverges from or falls short of this specification, the gap is named in section 10 with a concrete remediation.
+Status: theory in revision, version 2. Aporia Zero is a research protocol, not production software. There is no mainnet and no token.
 
-Notation is ASCII on purpose. lambda is the security parameter. H is a collision resistant hash. PRF is a pseudorandom function. A fraction written beta means a fraction of total stake, not of validator count, unless stated. "Identity" means a registered participant identity, distinct from a validator.
+## Changes from v1
 
-## 1. Scope and what this document changes
+v1 (2026-11-30) turned the 2024 README claims into a specification and closed the fee free spam gap with an identity rate limited admission quota. v2 keeps what survived review and changes the rest.
 
-README.md advertises three properties: zero fee transactions, identity based proof of stake for consensus, and zero knowledge privacy. Taken literally and together these are in tension. A fee of zero removes the price that normally rations block space and pays validators. Identity based weighting, if naive, either does nothing against Sybil attacks or reintroduces a trusted identity authority. Privacy at the transaction layer does not by itself hide the metadata that deanonymizes users in practice.
+1. The thesis is narrowed to one category: free, private payments for humans. Aporia no longer competes on raw throughput or on general smart contracts.
+2. The per identity admission quota of v1 gave every transaction a stable pseudonym, which contradicted v1's unlinkability claim. For shielded transactions v2 replaces it with rate limiting nullifier (RLN) proofs: a sender proves anonymously that it is a registered member acting within its quota for the current epoch, and exceeding the quota reveals its secret and forfeits half or more of its bond.
+3. Consensus reuses CometBFT instead of a custom protocol. Committee sampling and VRF leader election are dropped.
+4. Post quantum stance: confidential from genesis (hybrid X-Wing note encryption, hash based commitments, nullifiers and spend authority), sound by migration (the proof system and the signatures are replaced before a cryptographically relevant quantum computer exists, with a turnstile, a recovery path and post quantum checkpoints).
+5. Ordering and MEV, the security budget, and an evaluation plan with acceptance criteria are specified.
+6. An independent adversarial review of the first v2 draft (2026-12-02) found, among other things, that the spend proof was not bound to its transaction, that four constraints were missing from the spend statement, that the admission pipeline conflicted with CometBFT's mempool recheck, and that the post quantum plan was incomplete. This revision addresses those findings. A second pass confirmed the fixes and found two new problems, a verification cache that would have let block validity depend on what a node had cached, and an onboarding path that free keys could crowd out; both are addressed as well.
 
-This document resolves those tensions with four design commitments.
+Notation is ASCII on purpose. `H_tag(...)` is a collision resistant hash with a distinct domain tag for each use (`leaf`, `a1`, `rln`, `x`, `digest`, `pk`, `cm`, `nf`), modeled as a random oracle where needed. `p` is the prime of the proof system's scalar field, and all arithmetic on RLN shares is modulo `p`. Facts about other systems are public information as of mid 2026; see the references at the end.
 
-1. Consensus weight is stake, and only stake. Splitting stake across many identities does not change total weight, so consensus is Sybil resistant by construction. Randomness for leader election comes from a verifiable random function, not from a hash of an identity commitment.
-2. Identities are used only where scarcity is actually needed, which is admission control. An identity carries a cost to mint and a rate limited admission budget. This is what replaces the fee as the spam limiter.
-3. Every resource and economic mechanism has a hard limit, a circuit breaker, and a fallback. Under attack the chain degrades to serving its secured set. It does not halt and it does not fork. Survival takes priority over throughput and over revenue.
-4. Privacy is specified as a precise indistinguishability statement, and the leakage that the zero knowledge layer does not cover is stated plainly rather than hidden.
+## 1. Thesis and positioning
+
+1.1 Thesis. Aporia Zero is a payment chain on which a person can send value privately and pay no fee, and on which spam is still expensive. These three properties usually pull against each other: fees ration block space, privacy removes the identities that rate limits need, and free admission invites floods. The claim of this design is that anonymous rate limiting resolves the conflict. Every shielded transaction carries a zero knowledge proof that its sender is a registered member acting within its quota for the current epoch, without revealing which member it is.
+
+1.2 What Aporia is not. It is not a general purpose smart contract platform, not a high throughput execution layer, and not a new consensus protocol. Those categories are crowded and run into the hard limits of section 1.4, and competing in them would spend the project's novelty where it cannot win.
+
+1.3 Positioning.
+
+| System | Fee free | Private by default | Spam control | Post quantum confidentiality |
+|---|---|---|---|---|
+| Zcash | no | partly (about 59 percent of transactions shielded in February 2026, per a commissioned report) | fees | on its roadmap |
+| Monero | no | yes | fees | no |
+| Nano | yes | no | proof of work and balance based priority | no |
+| IOTA Rebased | only when a third party sponsors the gas | no | gas | no |
+| Status Network (Ethereum layer two) | within a quota | no | RLN quota, gas paid beyond it | no |
+| Aporia v2 (target) | yes | yes | RLN quota with slashing | from genesis |
+
+The admission idea is not new. ePrint 2026/1666 describes RLN based gasless sequencer admission for Ethereum layer two rollups and reports that Status Network, a deployed layer two, implements it: users transact within a per epoch gasless quota, beyond it they pay gas, and RLN keeps users within quota pseudonymous. Its transactions are otherwise ordinary public transactions. Waku uses RLN for spam control in peer to peer messaging. Post quantum privacy alone is not a differentiator either: Zcash has a large shielded user base and a migration roadmap, and Tezos is testing post quantum private payments. Aporia's contribution is the combination in the last row: RLN admission, shielded by default, no fee path at all, and post quantum confidentiality from the first block.
+
+1.4 Limits no chain can beat. These bound every design, this one included, and no claim in this document exceeds them.
+- Fault tolerance: deterministic finality under partial synchrony requires Byzantine voting power below one third.
+- Latency: global finality is bounded below by network round trips, and leading chains are already below one second.
+- Throughput: when every full node executes every transaction, throughput is bounded by the hardware the protocol demands.
+- Fee free admission: without a price, block space must be rationed by another scarce resource (stake, personhood, or work). Aporia rations by membership, and membership has a cost.
+- Post quantum cost: lattice signatures and key encapsulations are one to two orders of magnitude larger than their elliptic curve counterparts, they do not aggregate, and hash based proofs are much larger than pairing based ones.
 
 ## 2. System model
 
 Participants.
-- Users hold accounts or shielded notes and submit transactions.
-- Identities are registered participants. An identity is a public key bound to a minting cost (section 6.2). A user may control several identities, at a cost per identity.
-- Validators lock stake and run consensus. A validator is identified by a stake bonded key. Validator weight is the bonded stake.
+- Members hold a membership secret `a0` and a leaf in the membership tree. Membership is obtained by posting a bond or by presenting a personhood credential (section 4).
+- Users hold shielded notes. A user is usually a member too, but need not be (section 6.8).
+- Validators bond stake and run CometBFT. Validator weight is bonded stake.
 
-Network. Messages are gossiped. We assume partial synchrony: there is an unknown global stabilization time GST, after which message delay is bounded by a known Delta. Before GST delays are arbitrary. This is the standard setting for Byzantine fault tolerant finality and is strictly weaker than assuming synchrony.
+Network. Partial synchrony: after an unknown global stabilization time GST, message delay is bounded by `Delta`; before GST it is arbitrary.
 
-Time. Progress is organized into slots of fixed duration (block time). A fixed number of slots forms an epoch. The validator committee and the per identity admission parameters are fixed for the duration of an epoch and recomputed at epoch boundaries.
+Time. Blocks have heights. Epochs are defined by height, `epoch(h) = floor(h / H_e)`. Roots are checkpointed every `H_r` heights, with `H_r` dividing `H_e`; a root is accepted if it was checkpointed within the last `W_h` heights, with `W_h <= H_e`. Counting in heights instead of wall clock time removes clock skew from quota accounting and makes every bound in section 6.5 deterministic.
 
 Cryptographic assumptions.
-- A collision resistant hash H.
-- A signature scheme that is existentially unforgeable under chosen message attack. The current curve is BLS12-381, which also supports pairings used by the proof system.
-- A verifiable random function VRF: given a secret key and an input, it outputs a pseudorandom value and a proof that the value is correct for the corresponding public key.
-- A zero knowledge succinct non interactive argument of knowledge (zkSNARK) with a structured reference string. The reference string must be produced by a multi party ceremony (section 7.4). Groth16 as used today requires a per circuit trusted setup.
-- A hiding and binding commitment scheme for note commitments (a Pedersen or Poseidon based commitment, not the affine map used in the current circuit).
+- `H_tag` is Poseidon with per use domain tags, efficient inside the proof system.
+- The initial proof system is Groth16 over BN254: knowledge sound, perfectly zero knowledge, with mature RLN and note circuit tooling, and a per circuit setup (section 8.7). BN254 gives roughly 100 bits of classical security after recent number field sieve improvements, and it is not post quantum sound, so it is a starting point with a planned migration (section 8.5), not a long term choice.
+- Validator signatures start as CometBFT's Ed25519, with a migration path to ML-DSA (section 8.5).
+- Note encryption uses X-Wing, a hybrid of X25519 and ML-KEM-768 that is secure if either component is secure.
 
 ## 3. Threat model
 
-Consensus adversary. A Byzantine adversary controls validators holding a fraction beta of total bonded stake. It can equivocate, censor, reorder, and delay messages up to the network model. We require beta < 1/3 for safety and liveness. The adversary is adaptive across epochs but cannot retroactively change which committee was sampled for a past epoch once randomness is revealed.
+- Consensus adversary: controls validators with less than one third of voting power; may equivocate, censor and delay within the network model.
+- Sybil adversary: creates unlimited keys at no cost, but each membership costs a bond or a personhood credential.
+- Denial of service adversary: floods transactions, including transactions with invalid proofs and valid transactions that cannot be admitted, to exhaust memory, bandwidth and verification CPU.
+- Privacy adversary: a global passive observer of the ledger and the network; an active variant also controls some peers, relays or validators.
+- Ordering adversary: a validator or relay that reorders, censors, or rewrites transactions for profit.
+- Quantum adversary: today it records ciphertexts, addresses and proofs (harvest now, decrypt later); in the future it may break discrete logarithm assumptions, forge proofs over pairing friendly curves, and forge old Ed25519 signatures.
+- Issuer adversary: a compromised personhood issuer that mints credentials.
 
-Sybil adversary. An adversary may create unlimited keypairs at no protocol cost. It may register many identities, but each registration carries the minting cost of section 6.2. It may split stake across many validator keys.
+Out of scope: Byzantine power of one third or more; network anonymity beyond the baseline of section 8.6; hardware side channels.
 
-Denial of service adversary. An adversary wants to exhaust validator resources (mempool memory, bandwidth, validation CPU, state growth) by flooding transactions. It controls many identities and many network endpoints. It does not need its transactions to be valid in the end, only to consume work on the way in.
+## 4. Membership
 
-Privacy adversary. A global passive adversary observes the ledger and the network. It wants to link senders to recipients, deanonymize amounts, or link an identity across transactions. A stronger active adversary also controls some peers and can probe timing.
+4.1 Leaves, tiers and periods. A member's leaf is `H_leaf(a0, t, p0)` for a tier `t` and a validity period that starts at epoch `p0` and lasts `P` epochs. Each tier has a per epoch quota `k_t` (with `k_t <= k_max`) and a bond `B_t`. Tiers are discrete and few, so that the anonymity set of a transaction is the set of members in its tier rather than a precise stake value.
 
-Economic adversary. A rational validator wants to maximize reward and will deviate if deviation pays. Nothing at stake and long range attacks fall here.
+4.2 Joining and rotation. A leaf is registered by a transparent transaction, so the link between a leaf and the account or personhood nullifier that pays for it is public. That link is what lets slashing find the bond. It does not link a member's transactions, because RLN proofs hide which leaf they use.
+- Bond route: lock `B_t` in the staking module for the lifetime of the membership.
+- Personhood route: present a zero knowledge proof over a personhood credential, for example the issuing state's signature on an electronic passport chip. The proof emits a personhood nullifier, so one credential has at most one active membership, and after a slashing that nullifier is barred for a cooldown of `K_cool` epochs, so a slashed person cannot simply register again. Because the signed data on a chip is static and can be copied, the proof must also show possession of the chip through its active or chip authentication where the document supports it; documents without it are a cloning risk. To make issuer revocation possible, registration records a coarse issuer group, which leaks that group. This route still posts a small refundable bond `B_min`, so that slashing always has something to take.
+- Rotation: before a leaf's period ends, the owning account registers a fresh leaf with a new `a0` whose period starts exactly when the old one ends (`p0' = p0 + P`), so one bond backs at most one valid leaf in any epoch. The bond stays slashable for the old leaf until `L_claim` after the last epoch in which its tags are accepted, which is its period end plus one epoch. Rotation limits what a revealed secret exposes (section 6.3).
+- Exit: an exiting member's bond unbonds after a delay `U >= W_h + 2 * H_e + L_claim`, where `L_claim` bounds the time for a slashing claim to be included. Claims against a leaf removed within `U` are still accepted, so exiting does not escape slashing.
 
-Out of scope for this version. Fault tolerance above beta = 1/3, which is impossible for partially synchronous BFT. Full network level anonymity, which needs a separate transport layer (section 7.5). Hardware side channels on validators.
+4.3 Sybil statement. Consensus weight is bonded stake and does not change when stake is split across keys. Admission capacity is `k_t` per membership per epoch, and each membership costs a bond or a credential, so splitting into more memberships buys capacity only in proportion to what is paid. There is no free amplification in either subsystem. The residual risks are a compromised personhood issuer and documents without chip authentication; both are bounded by the per membership quota and by issuer revocation (section 10).
 
-## 4. Identity layer
+## 5. Consensus
 
-The purpose of the identity layer is admission control, not consensus weight. Separating these two roles is the central correction to the original design.
+5.1 Choice. Aporia runs on CometBFT and implements its state machine through ABCI, as Penumbra and Namada do. A new consensus protocol would add risk and add nothing the thesis needs.
 
-4.1 Why the original identity weight is unsound. The current selection code computes an identity weight as H(commitment) / 2^k, a value uniform in [0, 1), and multiplies it into the selection probability. This is a random number uncorrelated with any scarce resource. It does not raise the cost of a Sybil attack, because an attacker can grind commitments to obtain a favorable hash, and it distorts stake proportionality. It is removed from consensus entirely.
+5.2 Properties used.
+- Safety: no two conflicting blocks are committed at one height while Byzantine voting power is below one third. The argument is quorum intersection. A commit needs precommits from more than two thirds of voting power; any two such sets intersect in more than one third, which must contain an honest validator; an honest validator precommits at most one block per height and round and follows the locking rule across rounds, so it cannot be part of both commits.
+- Liveness: after GST a block is committed within a bounded number of rounds, because proposers rotate and round timeouts grow until they exceed the real message delay.
+- Finality: deterministic, at commit. Committed blocks are never reorganized.
+- Accountability: duplicate votes produce evidence, and the state machine slashes on it. Amnesia attacks, in which validators break the locking rule across rounds, are not attributable from CometBFT's evidence, so a fork caused that way would not be slashed automatically. This only matters above the one third bound, but it limits the emission breaker of section 10.
+- Block binding: the header at height `h` commits to the block's transaction data and to the application state hash produced by executing block `h - 1`.
 
-4.2 What an identity is. An identity is a public key id_pk accompanied by one of:
-- a proof of personhood credential from an accepted issuer, rate limited to one active identity per credential, or
-- a refundable identity bond: a stake amount B_id locked for the lifetime of the identity and slashable for provable abuse.
+5.3 Validator set. The `N_max` validators with the most bonded stake vote. With no sampled committee there is no sampling failure probability to bound. Message complexity grows with the square of the set size, which is why `N_max` is capped.
 
-The protocol treats these uniformly as "an identity with minting cost C_id", where C_id is either the scarcity of the personhood credential or the opportunity cost of the locked bond B_id. The anti spam analysis in section 6 depends only on C_id being positive and non trivial, not on which mechanism provides it.
+5.4 Known limitation. CometBFT rotates proposers deterministically by stake, so the next proposer is predictable and can be targeted with a denial of service attack. Secret leader election is an open problem (section 13).
 
-4.3 Sybil resistance statement. Consensus weight is a function of bonded stake only and is invariant under partitioning: for any split of a stake S into identities with stakes S_1 + ... + S_m = S, the total consensus weight is unchanged. Therefore creating identities cannot increase consensus influence. Admission budget (section 6) is a function of identity count and stake, but each identity costs C_id to mint, so admission influence grows only in proportion to cost paid. There is no free Sybil amplification in either subsystem.
+## 6. Fee free admission with anonymous rate limits
 
-## 5. Consensus: stake weighted Byzantine fault tolerant finality
+6.1 Lanes.
+- Shielded lane: transfers inside the shielded pool. They carry one proof covering the spend statement (section 8.3) and the RLN statement (section 6.2), and no sender identity. Payments are expected to use this lane.
+- Transparent lane: staking, leaf registration and rotation, slashing claims, and value crossing the shielded boundary. The sender is public in this lane, so a per account bucket leaks nothing new. Every transparent transaction must authenticate against state before it touches any budget: its sender's balance must cover what it locks or moves (a bond, a deposit) plus a minimum balance `m_min`, or it must carry a valid proof (a personhood registration, or a slashing claim, which needs a valid secret for a real leaf). Keys with neither are rejected by a state lookup, so free keys cannot crowd anyone out. Each authenticated account gets its own bucket, so its Sybil cost is `m_min` or a bond. A withdrawal has no transparent sender: it is authenticated by its spend proof, after the input nullifier lookup and before verification as in section 6.4, and its recipient needs no balance, so value can always leave the pool to a fresh address. Registrations, claims and withdrawals draw from reserved shares of the budget (section 7), so onboarding, slashing and exits keep working under load.
 
-The consensus goal is deterministic finality under beta < 1/3 in partial synchrony, with stake weighted participation and verifiable leader election. We refer to this as ZK-IPS, keeping the project name, but the "identity" in consensus is the stake bonded validator key, and the zero knowledge part is the optional privacy of the validator's identity commitment, not a source of weight.
+6.2 The RLN statement. Every shielded transaction has a digest `D = H_digest(fields)` over every field except the proof and the two RLN outputs `y` and `nf_rln`; this includes the lane, the epoch, the tier, both roots, the nullifiers, the output commitments, `v_pub`, `d`, any transparent recipient or depositor account, and the hashes of the note ciphertexts. Its RLN input is `x = H_x(D)`. The proof establishes knowledge of `a0`, `p0` and a message index `j` such that:
+1. membership: `H_leaf(a0, t, p0)` is a leaf under a membership root `R_m` that is an accepted checkpoint root, and `p0 <= e < p0 + P`;
+2. quota: `0 <= j < k_t`;
+3. share: `a1 = H_a1(a0, e, j)` and `y = a0 + a1 * x (mod p)`;
+4. nullifier: `nf_rln = H_rln(a1)`;
+5. binding: `D` is a public input that is used in a constraint (for example squared), so that the proof is valid only for that digest. In Groth16 a public input that no constraint uses has no effect on verification and binds nothing.
 
-5.1 Committee and leader selection.
-- At each epoch boundary, a fresh randomness seed is produced (section 5.5). Using this seed, each validator evaluates its VRF. A validator is in the epoch committee if its VRF output, scaled by its stake fraction, crosses an inclusion threshold calibrated to yield an expected committee size of N_c. This is verifiable: anyone can check the VRF proof.
-- For each slot, a leader is the committee member whose VRF output on (seed, slot) is lowest, weighted by stake. Ties and absent leaders are handled by the view change rule (5.4).
+Public: `R_m, e, t, D, x, y, nf_rln`. Hidden: `a0, a1, p0, j`, and which leaf.
 
-5.2 Block proposal and voting. A block commits to parent hash, height, view number, state root, and transaction root. The leader proposes. The committee runs a two phase vote:
-- prepare: a committee member signs prepare for a proposed block if it extends the member's current highest finalized block and the proposal is well formed.
-- commit: a member signs commit for a block once it has seen prepare signatures from more than 2/3 of committee stake.
-A block is finalized when commit signatures from more than 2/3 of committee stake are collected. Finalization is deterministic and irreversible (5.3).
+Each of the `k_t` messages a member may send in epoch `e` has its own nullifier, and the nullifiers of one member are unlinkable to each other and across epochs. A single share `(x, y)` with `x != 0` is a point on a line whose slope `a1` is pseudorandom to an observer, so it reveals nothing about `a0`.
 
-5.3 Safety. Claim: if Byzantine stake in the committee is below 1/3, no two conflicting blocks at the same height are both finalized.
+6.3 Double signalling and slashing. If two valid transactions in the same epoch carry the same `nf_rln` and different `x`, their shares lie on the same line, and anyone can recover
 
-Argument. Finalization of a block at a height requires commit signatures from a set of validators holding more than 2/3 of committee stake. Suppose two conflicting blocks b and b' at the same height are both finalized, by commit sets Q and Q'. Each of Q and Q' holds more than 2/3 of stake, so their intersection holds more than 1/3 of stake (since weight(Q) + weight(Q') > 4/3 implies weight(Q and Q') > 1/3). Because Byzantine stake is below 1/3, the intersection contains at least one honest validator. An honest validator signs commit for at most one block per height (it checks for a conflicting prepare it already signed and refuses to equivocate). This contradicts the honest validator having committed to both b and b'. Therefore no two conflicting blocks are finalized. This is the standard quorum intersection argument. The bound is tight in this sense: safety holds for Byzantine stake at most 1/3, and a violation needs Byzantine stake strictly above 1/3. With strict two thirds quorums the intersection is strictly above 1/3 of stake, so at exactly 1/3 the intersection still contains an honest validator and safety is preserved.
+    a0 = (x1 * y2 - x2 * y1) / (x1 - x2)   (mod p)
 
-5.4 Liveness. Claim: after GST, the protocol finalizes a new block within a bounded number of views.
+- Claim. A slashing claim is a transparent transaction that presents `a0`, `t` and `p0`, and shows that `H_leaf(a0, t, p0)` is a current leaf or one removed within the unbonding delay `U`. A claim is valid only while the leaf's bond is still unslashed, and a mempool keeps at most one pending claim per leaf, so one public `a0` cannot be turned into a flood of claims against the reserved claim share. The first included claim wins. The bond is split: a fraction `r <= 1/2` goes to the claimant and the rest is burned. Since anyone who saw both transactions can compute `a0`, the fastest party, often a proposer, will usually win the reward; that still rewards detection, and the penalty is at least half the bond, so slashing oneself is always a net loss.
+- Blacklist. When `a0` becomes public in epoch `e`, every node computes the member's nullifiers `H_rln(H_a1(a0, e', j))` for `e'` in `{e - 1, e, e + 1}` and every `j < k_t`, and rejects them. This covers the previous epoch's tags, which are still accepted during `e`, and, because `W_h <= H_e`, every accepted root that still contains the removed leaf. The node keeps the blacklist until no accepted root contains the leaf.
+- Rebroadcasts. Two transactions with the same `nf_rln` and the same `x` carry the same digest, so they are the same transaction. They are deduplicated and never slashed.
+- Retroactive linkage. Once `a0` is public, every `nf_rln` that leaf ever produced can be recomputed, so all of the member's shielded transactions in that validity period become linked to each other and to the leaf, and through the leaf to its bond account or personhood nullifier. Rotation (section 4.2) limits this to one period of `P` epochs. Honest errors (section 6.7) therefore cost privacy as well as money. A slashable construction with forward secrecy is an open problem.
 
-Argument. Views advance on a timeout: if a committee member does not see a finalized block within a view timeout T_view, it votes to change view and rotate the leader. Leaders are drawn by VRF in proportion to stake, so the probability that a given view has an honest leader is at least the honest stake fraction, which exceeds 2/3. After GST, an honest leader's well formed proposal reaches all honest members within Delta, and honest members (more than 2/3 of stake) complete prepare and commit within a bounded number of message delays, finalizing the block. The expected number of views until an honest leader is below 3/2, so finalization occurs in O(1) expected views, each of duration O(Delta). This requires the view timeout T_view to exceed the post GST round trip, on the order of a few times Delta, so that an honest leader is not timed out in the middle of a proposal; under a known Delta a fixed T_view above that bound suffices, and implementations that do not know Delta grow the timeout each view until progress resumes. Before GST liveness is not guaranteed, which is unavoidable under partial synchrony; safety still holds.
+6.4 Admission pipeline. CometBFT calls CheckTx when a transaction first arrives and again (recheck) on every pending transaction after each block. A node runs the following steps for a new shielded transaction, cheapest first; no step after a rejection runs.
+1. Peer limits: per peer bandwidth and message budgets with peer scoring, which bound the work any single peer can cause.
+2. Stateless checks: size; the fixed shape; `D` recomputed from the transaction's fields (a digest carried in the transaction is never trusted); `e` is the current or previous epoch; `R_m` and the note anchor `R` are accepted checkpoint roots; `x = H_x(D)` and `x != 0`; `nf_1 != nf_2`; every field element is canonical (less than `p`).
+3. Nullifier peek, recording nothing: if `nf_rln` is blacklisted or marked bad, reject. If `(e, nf_rln)` is committed or pending with the same `x`, the transaction is a rebroadcast: drop it. If it is committed or pending with a different `x`, verify this transaction's proof once; if it verifies, emit slashing evidence, mark `nf_rln` bad, and blacklist the recovered `a0` locally; drop the transaction either way.
+4. Spend nullifier check: reject if an input nullifier is already spent or pending.
+5. Gates, consuming nothing: reject with a retry signal if the breaker refuses the transaction's tier or if its tier's share of the budget (section 7) has no token left.
+6. Proof verification: one Groth16 check for the combined statement. Results are cached in a bounded cache keyed by the exact transaction bytes, proof included, so resubmitting the same bytes is not verified again. Keying by the public inputs alone would let a copy with a garbage proof ride on an honest transaction's cache entry.
+7. Atomic commit, under one lock: re-check `(e, nf_rln)` and the input nullifiers; if they are still free, consume one token from the tier share, record the pending entry `(e, nf_rln, x, y, tx hash)` and the pending input nullifiers. If any check fails, nothing is consumed.
 
-5.5 Randomness. The epoch seed must be unpredictable and unbiasable by the adversary. Hashing an identity commitment, as in the current code, is grindable and unsafe. The seed is instead derived from the aggregated VRF outputs of the previous epoch's committee, so no single party controls it and any attempt to withhold a contribution is detectable. A verifiable delay function over the aggregate is an optional hardening to remove last revealer bias.
+Recheck: after each block the node re-validates only conditions that depend on committed state: the epoch and both roots are still accepted, no input nullifier was committed, `nf_rln` is not blacklisted, and `(e, nf_rln)` was not committed by a different transaction. It verifies no proof, consumes no token, and does not mistake the transaction's own pending entry for a duplicate. If a committed transaction used the same `(e, nf_rln)` with a different `x`, the pair is a verified double signal, so the node also emits slashing evidence and blacklists the recovered `a0`, as in step 3. A transaction that fails recheck, or that expires from the mempool, is evicted and its pending entries are released.
 
-5.6 Block binding. The current block hash commits only to height and previous hash, so two different blocks at the same height collide and the payload is uncommitted. The specification requires the block hash to commit to parent, height, view, state root, and transaction root, so that a signature over the block hash authenticates the entire block. This is a prerequisite for the safety argument to mean anything.
+Transparent lane: the same steps with the per account bucket of section 7 instead of the RLN checks in steps 3 and 6.
 
-5.7 Replacing the stated fork bound. README.md states P(fork) <= (f/n)^c without a model. With deterministic finality there is no probabilistic fork of finalized blocks at all under beta < 1/3; a reversion requires more than 1/3 of stake to be provably slashed. The only probabilistic element is committee sampling: if the global Byzantine stake fraction is beta < 1/3, the probability that a sampled committee of expected size N_c has at least 1/3 Byzantine stake decays exponentially in N_c by a Chernoff bound, roughly exp(-N_c * D(1/3 || beta)) where D is the Kullback Leibler divergence. Choose N_c so this is below 2^-40 for the target beta. This bound treats committee inclusion as a sum of independent stake weighted draws. When stake is concentrated in a few large validators the effective number of independent samples is below N_c and the concentration is weaker, so N_c must be chosen with that concentration in mind, or stake must be capped per validator. This is the correct replacement for the README bound.
+Why this order.
+- Cheap state lookups (steps 3 to 5) run before verification, so valid but inadmissible transactions (a spent note, a full tier, a tripped breaker) cost no verification however often they are resubmitted, and the verified cache covers the rest.
+- Recording happens last and atomically with the token, so a transaction rejected for capacity does not burn its member's nullifier and can be retried, and concurrent copies of one transaction (including copies whose Groth16 proofs were re-randomized into different bytes) consume at most one token, because the pending entry is keyed by `(e, nf_rln)`, not by bytes.
+- Replaying an admitted transaction stops at step 3, before any verification or token.
 
-## 6. The fee free anti spam and incentive mechanism
+Block execution. CheckTx is advisory, because each node has its own mempool and a proposer may include transactions the node never saw. Block execution therefore checks each transaction against the block's working state, which is the committed state plus the effects of the earlier transactions in the same block: `D` is recomputed from the transaction's fields, the roots and epoch are accepted, `nf_1 != nf_2`, the input nullifiers are unspent, `(e, nf_rln)` is unused (a second use with a different `x` is rejected and is slashing evidence), `nf_rln` is not on the blacklist that committed slashing claims define (section 6.3), the per block caps of section 6.5 hold, and the proof verifies. Each node verifies every proof itself or reuses only an exact byte match from its verified cache, so block validity never depends on what a node happens to have cached. Committed state therefore holds at most one transaction per `(e, nf_rln)` and never spends a note twice. Detection of double signalling is best effort, because the second transaction may never reach a block, but the quota itself always holds on chain.
 
-This is the central contribution. A zero fee chain has removed the price that rations block space and the revenue that pays validators. Both must be replaced.
+6.5 Bounds. All bounds are per block, so none depends on how long an epoch lasts in wall clock time.
+- A block contains at most `C_block` shielded transactions, and at most `C_t` from tier `t`, where the caps of all tiers other than the base tier sum to at most `C_block - C_base`, so that `C_base` places are always left for the base tier; these are block validity rules. A proposer can still leave those places empty (section 9).
+- The committed RLN nullifier set covers the current and previous epoch only, so it has at most `2 * C_block * H_e` entries. With `C_block = 1000` and `H_e = 600` that is 1.2 million entries, about 125 MB of raw data and roughly twice that with index overhead, kept in the application database.
+- Pending entries are bounded by the mempool's capacity, and the verified cache and the blacklist (`3 * k_t` entries per slashed member, kept for at most two epochs) have fixed caps.
+- The mempool's wall clock token bucket remains as a local guard against floods between blocks. When it is exhausted the node refuses new transactions with a retry signal; nothing in the shielded lane halts.
 
-6.1 Why zero fee is dangerous by default. In a fee market, submitting a transaction costs the sender, so flooding is self limiting: an attacker pays per spam message. At zero fee the marginal cost of a transaction is zero, so a single machine can exhaust mempool memory, bandwidth, and validation CPU for free. The current code makes this worse: the "proof of computation" that was meant to be the limiter is two stub functions that return 0 and true, and they are not even wired into the mempool. There is no working limiter today.
+6.6 Spam cost. Sustaining `F` committed shielded transactions per block needs at least `F * H_e / k_max` memberships, each costing a bond or a credential, so the cost is linear in `F`. Exceeding a quota is not merely refused; it forfeits at least half the bond. An attacker who stays within quota cannot be slashed, so the defense against in quota saturation is the per tier share: saturating tier `t` for a whole epoch needs `C_t * H_e / k_t` memberships of that tier and locks `C_t * H_e * B_t / k_t` in bonds, which sets the minimum bond for a target attack budget, while the reserved base tier share keeps personhood members served regardless. A member can spend up to `2 * k_t` around an epoch boundary (unused previous epoch slots plus the current ones); this burst is bounded and accepted. What RLN does not bound is the cost of verifying invalid proofs, because an invalid proof has no valid nullifier to punish; that cost is bounded by the peer limits of step 1 and must be measured (section 12).
 
-6.2 The replacement: identity rate limited, stake weighted admission with hard caps. Rather than price block space, ration it. Every admitted transaction must come from a registered identity (section 4), and each identity has a token bucket admission budget.
+6.7 Honest error. A member who uses one message index `j` for two different transactions in one epoch is slashed even without malice, and loses the privacy of that validity period (section 6.3). Wallets must therefore treat `j` as consumed at first broadcast and never reuse it, even if that transaction fails or goes stale; a stale transaction (an expired root or epoch) is rebuilt with a fresh `j`. Devices that share a membership split the index space with a fixed device count `n_dev` for the lifetime of a leaf: device `d` uses only indices with `j mod n_dev = d`, and `n_dev` changes only at rotation. Because both roots are part of the digest and a root is accepted for only `W_h <= H_e` heights, a transaction that waits longer than `W_h` goes stale and must be rebuilt with a fresh `j`, which burns quota under congestion; `W_h` and `H_e` must therefore exceed the expected inclusion delay of every tier (section 12). The base tier bond should be small enough that an honest error is survivable.
 
-For identity i with bonded or associated stake s_i and total stake S:
-- sustained rate r_i = clamp(r_base + r_stake * (s_i / S), r_base, r_max) transactions per second.
-- burst depth b_i = clamp(b_base + b_stake * (s_i / S), b_base, b_max) tokens.
-A transaction from i is admitted only if i's bucket has a token; admission consumes one token; the bucket refills at r_i up to b_i.
+6.8 Free for whom. Transactions carry no fee. Membership needs a refundable bond (`B_min` on the personhood route), so participation is free once that bond is posted. A non member can transact by asking a member to relay, so a relay market can form off chain, and the relay learns the non member's network origin. A fee free protocol removes fees from the protocol; it cannot remove them from every market around it.
 
-Hard limits.
-- r_base > 0 is a floor so that any honest identity, including a zero stake user, can always transact at a minimum rate. The chain is usable without stake.
-- r_max is a ceiling so that no single identity, however large its stake, can monopolize admission. This bounds the influence of a whale and of a single compromised high stake identity.
-- A global token bucket at rate R_global, set from sustainable throughput (block space per second divided by average transaction size), caps total admission. The sum of local admissions can never exceed global capacity; when the global bucket is empty, admission enters priority mode (6.3).
+## 7. Aggregate limits and the transparent lane
 
-6.3 Circuit breaker and fallback. Survival over throughput.
-- Trip condition: if mempool depth exceeds a high water mark H_hi, or the global bucket fill ratio stays below a threshold for a sustained window, the controller trips.
-- Tripped behavior (priority mode): admit only transactions from identities above a stake percentile p_trip, serving the secured set first. Low stake identities are temporarily deprioritized, not censored permanently; their transactions are refused at admission with a retry signal, not silently dropped.
-- Reset: the controller resets to normal only when depth falls below a low water mark H_lo, with H_lo < H_hi (hysteresis), to avoid oscillation.
-- Fallback when the identity service is unavailable: fail closed. If the identity registry cannot be consulted, every requester is treated as the most conservative bucket (r_base, b_base), the breaker trip thresholds are tightened, and while tripped the secured set exception is withdrawn (a self claimed secured identity cannot be honored when the registry that would confirm it is down). The chain never fails open to unlimited admission.
+The aggregate layer is the admission controller in `network/pkg/antispam`, extended by this specification.
 
-Authentication precondition. The admission controller trusts the identity, the known flag, and the stake value it is handed. The component that calls it, the mempool admission path, must authenticate the transaction before calling admit: verify that the signature binds it to a registered identity that has paid the minting cost C_id, and set the stake input from the registry record, never from a value the sender asserts. The cost argument in 6.4 depends entirely on this. A caller that admits unauthenticated identities, or that trusts a sender claimed stake, lets an attacker obtain the r_max bucket or secured set priority for free, which voids the mechanism. Authentication is therefore a hard requirement of the integration and is pinned by the mempool integration test.
+Implemented and tested:
+- a global token bucket at `R_global` with burst `G`;
+- a circuit breaker with hysteresis: it trips when mempool depth reaches `H_hi` and resets at `H_lo`, with `H_lo < H_hi` (a configuration with `H_lo >= H_hi` degrades to a single threshold at `H_hi`); while tripped the transparent lane serves only authenticated accounts at or above a stake threshold;
+- a fail closed fallback when membership state is unavailable (`SetRegistryAvailable(false)` in the code): every account gets the base bucket, the breaker trips earlier, and the stake threshold exception is withdrawn;
+- for the transparent lane, a per account bucket for authenticated accounts (the known flag) with a floor `r_base` and a ceiling `r_max`; buckets are created only for admitted accounts, and when the tracked set is full, buckets that have refilled to capacity are evicted, which loses nothing because a full bucket equals a fresh one; requests without authentication share one base bucket, as defense in depth for a caller that skips the state check of section 6.1.
 
-6.4 Spam cost argument. Assume the authentication precondition above holds. An attacker controlling k registered identities can sustain at most k * r_max admitted transactions per second and a one time burst of k * b_max. To sustain a flood of F transactions per second it needs at least F / r_max identities, each costing C_id to mint, for a total cost (F / r_max) * C_id, which is linear in the attack rate F. Choosing r_max modest and C_id non trivial makes a large sustained flood expensive, with no per transaction fee charged to honest users. Independently of k, the global bucket caps total admitted work at R_global, and the circuit breaker sheds low stake load (the mempool is ultimately bounded by its own maximum size, section 8), so the worst case outcome of any flood is temporary deprioritization of low stake identities, not chain halt, memory exhaustion, or a fork. The limiter and the damage bound are therefore both explicit.
+Specified, not implemented:
+- the budget is divided into shares per lane and per tier, with reserved shares for the base tier, for leaf registrations, for withdrawals, and for slashing claims and staking; each share is enforced per block in consensus (section 6.5) and per second in the mempool;
+- while the breaker is tripped each tier is held to its reserved share instead of being shed by rank, so personhood members, who sit in the base tier, are never the first to lose service;
+- the shielded lane uses no per account bucket, because a bucket key would be a stable identifier; its per member limit is enforced by RLN.
 
-6.5 Why not proof of work per transaction. A client side proof of work (a hashcash style puzzle per transaction) is a fee free limiter that needs no identity. It is retained as an optional second gate for zero stake or unregistered senders, priced so that honest interactive use is painless and sustained flooding is costly. It is a complement to the identity quota, not a replacement, because proof of work alone rations by hardware, which favors the attacker with a GPU farm over the honest phone user. The identity quota rations by a cost the protocol sets.
+Authentication precondition. The controller trusts the account, the known flag and the stake value it is handed, so the caller must run the state check of section 6.1 and read balances, registration and stake from state, never from the sender's claim.
 
-6.6 Incentive soundness without fees. Validators earn no per transaction fee by construction. They are paid by a fixed, capped emission schedule (block reward), split among the committee in proportion to on time participation (prepare and commit votes included on time). This funds security without a fee market.
-- Hard cap: emission per block is fixed and the long run schedule is fixed in advance. There is no discretionary minting. Total supply is predictable.
-- Slashing: equivocation (two conflicting signed votes in one view or height) is slashable with the two signatures as evidence. Sustained unavailability reduces reward and, past a threshold, removes the validator from the committee.
-- Circuit breaker on emission: if a safety invariant is violated (for example evidence of a finality reversion attempt), emission can be paused by the same slashing governance that handles equivocation, so the protocol does not keep paying a compromised set.
-- Nothing at stake: because finality is deterministic and equivocation is slashable, signing conflicting histories is punished, which removes the nothing at stake incentive that afflicts naive longest chain proof of stake.
+## 8. Privacy
 
-6.7 Long range attacks and weak subjectivity. An adversary who acquires old validator keys could try to rewrite history from an old point. Deterministic finality plus periodic checkpoints give weak subjectivity: a new or long offline node must obtain a recent trusted finalized checkpoint (from the protocol's checkpoint set or a trusted source) and sync forward from it. Finalized blocks before the latest checkpoint are not reorganizable. This is the standard and accepted mitigation; it is stated as a requirement rather than left implicit.
+8.1 Model. Value is held in notes in a shielded pool. Creating a note appends its commitment to an append only note commitment tree; spending a note reveals its nullifier, which enters the spent set. Every shielded transaction has the same shape, two inputs and two outputs, padded with dummy notes of value zero. Wallets use the latest accepted checkpoint roots for both trees, so that the choice of root does not reveal when a wallet last synchronized.
 
-## 7. Privacy
+8.2 Keys, commitments and nullifiers, all hash based. A spending key yields an authorization key `ak` and a nullifier key `nk`; a note's owner field is `pk = H_pk(ak, nk)`. A note commitment is `cm = H_cm(v, pk, rho, r)` and its nullifier is `nf = H_nf(nk, rho, pos)`, where `pos` is the note's position in the tree. Ownership means knowing the preimage of `pk`, which a quantum adversary cannot derive from published data. A viewing key contains `nk`, so it can recognize spends, but never `ak`, which alone authorizes spending. Binding the nullifier to the position gives distinct notes distinct nullifiers.
 
-7.1 What the current code provides. Nothing usable. Transactions carry sender, recipient, and value in cleartext. There are no nullifiers. The zero knowledge circuits are toys (an affine map called a Pedersen commitment, a square root called a stake proof) and are not connected to transactions. The symmetric encryption is a single byte XOR and its authentication tag is computed over different data on encrypt and decrypt, so it cannot even round trip. None of the privacy claims hold today.
+8.3 The spend statement. Public: the transaction digest `D` (section 6.2), the note anchor `R`, input nullifiers `nf_1, nf_2`, output commitments `cm_1, cm_2`, public value `v_pub` and direction `d`. Private: for each input its note `(v, pk, rho, r)`, its position and authentication path, and its keys `ak, nk`; for each output its note `(v, pk_r, rho_out, r_out)`. The proof establishes:
+1. anchor: `R` is an accepted checkpoint root of the note tree (checked by the verifier against state, not by the circuit);
+2. inputs: for each input, either `v = 0` (a dummy) or its commitment is a leaf under `R`;
+3. keys: for each input, `pk = H_pk(ak, nk)` and the commitment opens to that `pk`, so the nullifier key is the one the note was created for;
+4. nullifiers: each `nf_i = H_nf(nk_i, rho_i, pos_i)`, and `nf_1 != nf_2` (checked by the verifier);
+5. outputs: each `cm_j` is a well formed commitment;
+6. balance: `sum(inputs) = sum(outputs) + v_pub` for a withdrawal and `sum(inputs) + v_pub = sum(outputs)` for a deposit, with `v_pub = 0` for a private transfer;
+7. range: every value and `v_pub` lies in `[0, 2^64)`; since `p` is about `2^254`, no sum can wrap modulo `p`, so the balance equation holds over the integers and value cannot be created by wraparound;
+8. binding: `D` is constrained as in section 6.2, and a deposit additionally carries the depositor's signature over `D`.
 
-7.2 Target model: a shielded pool. Privacy is provided by a shielded note based pool in the style of a simplified Zcash Sapling. Value is held in notes. A note commitment cm is added to an append only Merkle tree when a note is created. Spending a note reveals a nullifier nf, deterministically derived from the note, which is recorded in a nullifier set; a second spend of the same note produces the same nf and is rejected. The link between the spent note and the nullifier is hidden by the proof.
+A verifier learns `D`, `R`, the nullifiers, the output commitments, `v_pub` and `d`, and nothing else. Because `D` covers the transparent recipient, the ciphertexts and the RLN fields, nobody who sees a pending transaction can redirect a withdrawal, swap the ciphertexts, or reuse the proof in another transaction.
 
-7.3 The exact statement the zero knowledge proof proves. For a shielded transfer, the public inputs are the current Merkle root R, the nullifier nf, the output commitment cm_out, and any public value v_pub. The private witness is the input note (value v_in, owner secret sk, note randomness rho, blinding r_in), the Merkle authentication path from the input commitment to R, and the output note (value v_out, recipient public key pk_r, output randomness rho_out, blinding r_out). The proof establishes, in zero knowledge, that there exist witnesses such that all of the following hold.
-1. Membership: cm_in = Commit(v_in, pk(sk), rho, r_in), and cm_in is a leaf whose authentication path leads to the public root R.
-2. Nullifier correctness: nf = PRF_sk(rho). The derivation is deterministic in the note, so a double spend yields a repeated nf and is caught by the nullifier set, while the proof hides which leaf nf corresponds to.
-3. Output well formedness: cm_out = Commit(v_out, pk_r, rho_out, r_out).
-4. Balance and range: v_in = v_out + v_pub holds, and each of v_in, v_out, and v_pub is range checked to [0, 2^64). The range check on v_pub is essential: without it a prover could set v_pub to a value near the field modulus (on the order of 2^255) so that the equation holds modulo the field while v_out exceeds v_in, minting value by wraparound. Because every term is bounded to 2^64 and the field modulus is far larger, the sum cannot wrap, so the equation holds over the integers. A public deposit or withdrawal that moves value across the shielded boundary carries an explicit direction flag rather than a signed v_pub, so inflows and outflows are expressed without a field negative. This rules out value creation and negative balances.
-5. Ownership: knowledge of sk such that pk(sk) is the owner recorded in cm_in, which authorizes the spend.
-A verifier that accepts the proof learns only R, nf, cm_out, and v_pub. It does not learn v_in, v_out, the sender, the recipient, or which leaf was spent.
+8.4 Privacy definition and leakage. The target is ledger indistinguishability: two transaction sequences with the same public effects are indistinguishable to an observer of the ledger and of admission metadata. For the parts that protect confidentiality over time (note encryption, commitments, proofs) the observer is quantum polynomial time; a formal argument needs the quantum random oracle model for `H_tag`. v1 could not claim indistinguishability of admission metadata, because its quota exposed a stable identifier; the RLN fields of section 6.2 are unlinkable, so v2 can. What remains visible:
+- that a shielded transaction happened, its epoch and its tier, so tiers must be few and well populated, since a sparse tier is a small anonymity set that a proposer could also single out for censorship;
+- the boundary: `v_pub`, `d` and the transparent account of deposits and withdrawals;
+- the network origin of a transaction (section 8.6), and to a relay, the origin of a non member it relays for;
+- after a slashing, all transactions of the slashed leaf's validity period (section 6.3).
 
-Two refinements make the statement precise. First, nullifier non collision across distinct notes requires the note randomness rho to be unique per note; binding rho to the note's position in the commitment tree, as Sapling does, guarantees this so that two different notes cannot derive the same nf. Without it a user could self collide and burn one of their own notes; there is no cross user attack because sk is secret. Second, the statement above is written for one input and one output for clarity. Under the fixed transaction shape of section 7.5 the balance and range constraints are taken over the sums of the fixed input and output sets, each input carries its own membership and nullifier constraints, and unused slots are filled with dummy notes of value zero.
+8.5 Post quantum stance. Confidentiality loss is retroactive and permanent: ciphertexts recorded today can be decrypted once a quantum computer exists. Soundness loss is prospective: forged proofs and signatures become possible only after such a computer exists, and the systems can be replaced before then. v2 therefore makes confidentiality post quantum from genesis and soundness post quantum by migration.
 
-7.4 Trusted setup. Groth16 needs a per circuit structured reference string. The current setup samples the toxic waste (tau, alpha, beta) with a local random generator and discards it, which means whoever runs setup can forge proofs. The specification requires a multi party computation ceremony so that the reference string is secure as long as at least one participant is honest and discards their contribution. A transparent proof system (for example a PLONK or STARK family argument) is an alternative that removes the per circuit ceremony and is noted as a design option.
+Confidential from genesis:
+- Note encryption uses X-Wing (X25519 plus ML-KEM-768); each output note carries a 1120 byte encapsulation, plus the encrypted note and its authentication tag.
+- Commitments, nullifiers, RLN shares and spend authority are hash based (sections 6.2 and 8.2), so addresses reveal nothing a quantum adversary can turn into spending keys.
+- Groth16 is perfectly zero knowledge, so archived proofs reveal nothing about their witnesses to any adversary. If a PLONK family system is used instead, it must use the corrected blinding, because the zero knowledge argument of the original PLONK was shown to be flawed (Sefranek, ePrint 2024/848).
 
-7.5 Privacy definition and leakage. The target is ledger indistinguishability: for any two sequences of shielded transactions that produce the same public effects (same roots, same public values, same validity), no probabilistic polynomial time adversary observing the ledger can tell which sequence executed, beyond those public effects. This gives sender and recipient unlinkability and amount hiding at the ledger layer.
+Sound by migration, which requires four mechanisms in addition to the new proof system:
+1. Migration: the proof system moves to a hash based (STARK) system, and both validator signatures and transparent account signatures (deposits, registrations, claims, bonds) move to ML-DSA (ML-DSA-44 signatures are about 2.4 KB, ML-DSA-65 about 3.3 KB; the parameter set follows what the consensus engine supports), on a schedule announced well before quantum attacks are practical. Transparent addresses are hashes of public keys, so a key that has never signed stays safe until it migrates. RLN over a STARK friendly field needs a secret of at least 128 bits, which on small fields means an extension field.
+2. Recovery: after a cutoff, notes that were not migrated can be spent only with a hash based proof of knowledge of their keys and openings, so old notes stay spendable by their owners and by nobody else. Transparent accounts whose public keys were exposed and that did not migrate are frozen at the cutoff and released only with a hash based proof of knowledge of the seed their key was derived from, which a quantum adversary cannot invert. This works only because every account key and spending key is derived from a seed by a hash, which is therefore a key generation requirement from genesis.
+3. Turnstile: the chain tracks the shielded pool's total value from deposits and withdrawals in public, and rejects any withdrawal that would make it negative. A forged proof can then never take out more than was put in, so undetectable inflation cannot leak into the transparent economy.
+4. Checkpoints: validators sign periodic checkpoints with post quantum signatures, so that a node syncing from scratch cannot be fed a history rewritten with forged Ed25519 signatures.
 
-What the zero knowledge layer does not hide, stated plainly.
-- The fact and timing of a shielded transaction, and the growth of the commitment tree and nullifier set.
-- The number of inputs and outputs, unless transactions are padded to a fixed shape. The specification requires a fixed transaction shape (a fixed input and output count, padded with dummy notes) to avoid this leak.
-- Any public value v_pub and any interaction with the transparent (non shielded) pool. Moving value in or out of the shielded pool is visible at the boundary.
-- Network metadata: the IP address and timing of the node that first gossips a transaction. This is outside the zero knowledge layer entirely and requires a transport layer defense (a Dandelion style propagation or a mixnet). This is an open problem (section 9), and the privacy claim is explicitly limited to the ledger layer until it is addressed.
+Cost: after migration individual proofs grow to the order of a hundred kilobytes or more (the Tezos prototype reports about 300 KB), so the migration must include per block aggregation or recursion; the 5 KB target of section 12 applies to the initial pairing based system only.
 
-## 8. Resource and economic safety summary
+8.6 Network layer. The baseline is Dandelion++ style propagation, so that the first node to relay a transaction is not trivially its origin. This needs an application managed mempool, because CometBFT's default mempool floods every transaction to all peers. A mixnet transport is an open problem.
 
-Every mechanism that consumes a bounded resource or mints value has a limit, a breaker, and a fallback.
+8.7 Setup. Groth16 needs a per circuit structured reference string, produced by a multi party ceremony that is secure as long as one participant is honest. Changing a circuit means a new ceremony.
+
+## 9. Ordering and MEV
+
+With zero fees, ordering is the only price left, so the incentive to extract value from it needs explicit treatment.
+- Binding first: because every proof is bound to its transaction's digest (sections 6.2 and 8.3), a proposer or relay that sees a pending transaction cannot redirect a withdrawal, re-encrypt outputs, or reuse a proof. Without that binding, ordering would decide who receives a withdrawal; with it, it cannot.
+- Shielded lane: amounts, recipients and senders are hidden, so there is nothing to front run. A proposer can still delay or exclude shielded transactions, but it cannot single out a sender, because senders are unlinkable; it can single out a sparse tier.
+- Transparent lane: deposits, withdrawals and staking have no ordering dependent payoff in the payments scope.
+- Consequence: in the payments scope MEV is minimal. A threshold encrypted mempool, in which validators decrypt only after ordering is fixed, is a precondition for adding any exchange or other ordering sensitive feature, not a launch requirement.
+- Blanket censorship of the shielded lane is visible in the mempool but not prevented by CometBFT. Inclusion guarantees are an open problem.
+
+## 10. Incentives and the security budget
+
+- Emission: a fixed schedule followed by a constant tail emission per block, so that validator rewards never reach zero (Monero adopted a tail emission for the same reason). Inflation then declines as supply grows.
+- Rewards are split among validators by participation in commits; equivocation is slashed from evidence; prolonged absence removes a validator.
+- There is no fee revenue, so security depends on the value of bonded stake and therefore on the token price. This is inherent to fee free proof of stake and is stated rather than hidden.
+- Circuit breakers: emission pauses if a safety invariant is violated, for example equivocation evidence against more than a threshold of voting power. This breaker fires only on attributable evidence, so it does not cover amnesia attacks (section 5.2). A personhood issuer can be revoked by governance, which freezes the memberships of its issuer group until they are verified again.
+- RLN slashing pays the first claimant `r <= 1/2` of the bond and burns the rest.
+
+## 11. Limits, circuit breakers and fallbacks
 
 | Mechanism | Hard limit | Circuit breaker | Fallback |
-|-----------|------------|-----------------|----------|
-| Per identity admission | r_max rate, b_max burst | priority mode above mempool H_hi | r_base, b_base |
-| Global admission | R_global from block capacity | priority mode on sustained low fill | reject with retry, never fail open |
-| Identity minting | one per personhood credential, or bond B_id | rising bond under registration flood | fail closed if registry unreachable |
-| Validator emission | fixed capped schedule | pausable on safety invariant breach | no discretionary minting |
-| Committee sampling | expected size N_c with Chernoff margin | epoch halt if committee unformed | extend previous committee one epoch |
-| Mempool | max size, per account cap, expiry | drop lowest priority first | bounded memory, never unbounded |
+|---|---|---|---|
+| Per member admission | `k_t` per epoch, `k_t <= k_max` | slashing of at least half the bond on double signal | blacklist a slashed member's nullifiers for three epochs |
+| Block admission | `C_block` shielded transactions per block, `C_t` per tier, `C_base` places kept for the base tier | reserved shares for the base tier, registrations, withdrawals and claims | transactions wait in the mempool for a later block |
+| Mempool admission | `R_global`, burst `G` | breaker trips at depth `H_hi`, resets at `H_lo` | reject with a retry signal, never fail open |
+| Committed RLN nullifiers | `2 * C_block * H_e` entries | per block caps make overflow impossible | entries older than the previous epoch are pruned |
+| Verification work | per peer budgets, verified cache | peer scoring and disconnection | prefer known peers under load |
+| Membership | bond `B_t`, or one per personhood credential with chip authentication | issuer revocation | freeze the revoked issuer group's memberships |
+| Transparent accounts | state check (balance of at least `m_min`, or a valid proof), `r_max` per account, bounded tracked accounts with eviction of full buckets | breaker serves only the secured set | shared base bucket for unauthenticated requests and for overflow |
+| Shielded pool | turnstile on the pool's total value | reject withdrawals below zero | recovery proofs for unmigrated notes |
+| Emission | fixed schedule plus tail | pause on attributable invariant breach | no discretionary minting |
+| Validator set | `N_max` validators | evidence based slashing | round timeouts grow until progress resumes |
 
-## 9. Open problems
+## 12. Evaluation plan
 
-1. Network level metadata privacy. The ledger layer does not hide who originated a transaction. A Dandelion style propagation or a mixnet transport is needed, with its own threat model. Unsolved here.
-2. Transparent setup. Replacing Groth16 plus a ceremony with a transparent argument (PLONK with a universal setup, or a STARK) to remove per circuit toxic waste. A design option, not yet chosen.
-3. Identity issuance decentralization. Proof of personhood without a trusted issuer is an open research area. The bond based identity is a fallback that does not need an issuer but ties admission to wealth.
-4. Adaptive adversary and committee resampling. The Chernoff margin assumes the adversary cannot adaptively corrupt committee members after sampling within an epoch. Fast adaptive corruption needs either frequent resampling or forward secure signatures.
-5. Fee free priority under contention. When demand exceeds R_global and all senders are honest, the quota deprioritizes low stake users. A fairer scheme than stake percentile (for example proof of work tie breaking among equal stake) is an open design question.
-6. Cross shard and layer two. The README mentions sharding and layer two. Neither is modeled here. Deferred.
+The reference implementation is accepted when the following are measured and reported against Zcash (Orchard) and Nano:
+1. proving time for one shielded transfer with its RLN statement on a mid range phone, target at most 2 seconds;
+2. transaction size including the proof and both X-Wing ciphertexts, target at most 5 KB for the initial pairing based system;
+3. verification time per transaction per core, and CheckTx throughput per core, including recheck;
+4. commit latency with 100 validators spread across regions;
+5. a spam experiment: an attacker with `m` memberships floods within and beyond quota; report the committed rate per tier, the time to slash a double signaller, and node memory;
+6. an invalid proof flood and a valid but inadmissible flood: report the CPU cost and confirm that peer limits and the verified cache bound it;
+7. the anonymity set per tier under a realistic distribution of members;
+8. the inclusion delay per tier under load, compared with the root window `W_h`.
 
-## 10. Gap remediation, mapped to the code
+These targets are acceptance thresholds for a reference implementation that does not exist yet. They are not measured results.
 
-Each item is a concrete design that closes a gap named in the assessment. Items marked implemented are delivered in this change set. Items marked documented are specified here and pinned by a test where feasible.
+## 13. Open problems
 
-1. Fee free anti spam. Documented in section 6 and implemented as network/pkg/antispam, a standalone admission controller with per identity and global token buckets, hard caps, a circuit breaker with hysteresis, and a fail closed fallback, with a regression test. This replaces the role of the calculateComputationCost and verifyComputationProof stubs. Integration into the non compiling mempool package is a follow up, pinned by a skipped test.
-2. Identity weight in consensus. Documented in sections 4 and 5. Remediation: remove the random identity weight from selection, weight by stake, and draw randomness from aggregated VRF outputs rather than a grindable hash.
-3. Block binding. Documented in section 5.6. Remediation: the block hash must commit to parent, height, view, state root, and transaction root, and the Block type must carry a transaction root.
-4. Consensus safety and liveness. Documented in sections 5.3 and 5.4 with quorum intersection safety and post GST liveness. Remediation: implement two phase voting with real signature verification and equivocation slashing in place of the current non verifying quorum counter, and uncomment and complete the consensus module.
-5. Privacy. Documented in section 7 with the exact zero knowledge statement, a shielded pool with nullifiers, a fixed transaction shape, and an honest leakage statement. Remediation: replace the toy commitment and stake circuits with a note commitment plus nullifier circuit, add a nullifier set, and replace the XOR encryption with an authenticated cipher.
-6. Trusted setup. Documented in section 7.4. Remediation: a multi party ceremony for the Groth16 reference string, or a transparent proof system.
-7. Build health. The Rust core does not compile (arkworks 0.3 API against a 0.4 dependency, a missing proofs module, missing rocksdb and rand_chacha dependencies, a commented out consensus module, and signature mismatches). The Go network does not compile (missing go.sum entries, a Transaction type with both a Hash field and a Hash method, a missing zapcore import, and a missing pool Start method). These are pre existing and are reported in the session gate results, not worked around. Bringing either crate to a compiling state is a separate, larger task tracked as a follow up.
+1. Personhood issuance: coverage (not everyone has an electronic passport), multiplicity (people with several passports), documents without chip authentication, trust in issuers, and the nationality leak of issuer groups.
+2. Honest error slashing (section 6.7), which costs both bond and privacy; the mitigations reduce the risk but do not remove it.
+3. A slashable rate limit with forward secrecy, so that a revealed secret does not link past transactions.
+4. Relay markets for non members, and what relays learn (section 6.8).
+5. Post quantum migration: proof size after the move to STARKs, aggregation, and RLN over STARK friendly fields.
+6. Predictable proposers, inclusion guarantees, and censorship of sparse tiers (sections 5.4 and 9).
+7. Attributability of amnesia attacks (section 5.2).
+8. Network level anonymity beyond Dandelion++.
+9. Proving cost on phones.
+10. The long run security budget under a tail emission.
+
+## 14. Status of the code
+
+Verified on 2026-12-02 on branch `aporia/theory-and-gaps`.
+
+1. Aggregate admission: the controller in `network/pkg/antispam` implements the global bucket, the breaker, the fail closed fallback, per account buckets for authenticated accounts with eviction of full buckets, and a shared bucket for unauthenticated requests, with regression tests that pass under the race detector. Per lane and per tier shares and the state check of section 6.1 are specified, not implemented.
+2. RLN registry, share recovery, blacklist and slashing (sections 6.2 to 6.5): specified, not implemented; pinned by a skipped test.
+3. Shielded lane gate in the controller (section 7): specified, not implemented; pinned by a skipped test.
+4. Admission wiring: the live path today is the API's transaction submission in `network/cmd/main.go`, which calls `mempool.TransactionPool.AddTransaction`; that function checks only pool size, transaction size and duplicates, with no authentication and no call to the controller. `mempool.TransactionHandler` returns "not implemented" for every call, and there is no CometBFT dependency yet. Pinned by a skipped test.
+5. Spend statement, membership circuit and X-Wing note encryption (section 8): specified, not implemented. The 2024 toy circuits were removed when the build was repaired; the 2024 placeholder cipher in `core/src/crypto/encryption.rs` (a byte XOR) is still present and must not be used.
+6. Consensus: delegated to CometBFT (section 5). The 2024 consensus code in `core` is a dormant prototype and not part of v2.
+7. Build health: `cargo build` and `cargo test` pass in `core` (46 tests). `go build ./...` and `go vet ./...` pass in `network`. Where tests may bind local ports, `go test ./...` passes for `pkg/antispam` and fails 32 top level tests in `pkg/api` (8), `pkg/mempool` (10) and `pkg/p2p` (14); in a sandbox that forbids binding, more of them fail (45). The failures come from logic that is missing or that does not match the tests, and were left failing rather than faked.
+
+## References
+
+- RLN for gasless sequencer admission in Ethereum layer two rollups, describing Status Network: https://eprint.iacr.org/2026/1666
+- Waku RLN relay, privacy preserving peer to peer spam protection: https://arxiv.org/abs/2207.00117
+- Rate limiting nullifier, PSE: https://pse.dev/blog/rate-limiting-nullifier-a-spam-protection-mechanism-for-anonymous-environments
+- Zcash shielded usage and post quantum plans (a CoinDesk research report commissioned by a Zcash organization): https://www.coindesk.com/research/encryption-supremacy-zcash-and-privacy-in-the-age-of-scale
+- Tezos TzEL post quantum private payments: https://spotlight.tezos.com/tzel-and-the-future-of-blockchain-privacy/
+- IOTA gas pricing and transaction fees: https://docs.iota.org/about-iota/tokenomics/gas-pricing
+- How (not) to simulate PLONK, Sefranek: https://eprint.iacr.org/2024/848
+- Quantum disruption, a systematization of how post quantum attackers reshape blockchain security and performance: https://arxiv.org/abs/2512.13333
+- X-Wing, a hybrid KEM: https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/
+- NIST FIPS 203 (ML-KEM): https://csrc.nist.gov/pubs/fips/203/final
+- NIST FIPS 204 (ML-DSA): https://csrc.nist.gov/pubs/fips/204/final
+- Tornado Cash withdraw circuit, binding public inputs by squaring them: https://github.com/tornadocash/tornado-core/blob/master/circuits/withdraw.circom
+- Dandelion++: https://arxiv.org/abs/1805.11060
+- CometBFT: https://github.com/cometbft/cometbft
