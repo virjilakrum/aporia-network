@@ -750,6 +750,22 @@ func TestEntriesNotRecheckedAreReleasedAtTheNextBlock(t *testing.T) {
 	}
 }
 
+func TestEntryAdmittedSinceTheLastBlockSurvivesTheSweep(t *testing.T) {
+	r := newTestRegistry(t, testConfig(), 0)
+	s := newMember(rand.New(rand.NewSource(23))).signal(0, 0, 0, small(1), 1)
+	var b budget
+	commitEmpty(t, r, 0, 3)
+	if got, _ := r.Commit(s, b.take); got != Admitted {
+		t.Fatalf("commit: got %v", got)
+	}
+	if _, err := r.CommitBlock(3, nil); err != nil {
+		t.Fatalf("block 3: %v", err)
+	}
+	if !r.Recheck(s.Tx) || r.Stats().Pending != 1 {
+		t.Fatalf("an entry admitted since the previous block commit must survive the sweep to its first recheck, got %+v", r.Stats())
+	}
+}
+
 func TestCommitBlockConflictsPastTheBudgetSkipHashing(t *testing.T) {
 	const quota = 64
 	cfg := Config{EpochHeights: 10, BlockCap: 16, Quotas: []uint32{quota}, MaxPending: 64, MaxBlocked: 3 * quota * 16, BlacklistsPerBlock: 1}
