@@ -98,6 +98,7 @@ type entry struct {
 	x, y   Element
 	tx     TxHash
 	spends []Element
+	round  uint64
 }
 
 func (e entry) signal(k key) Signal {
@@ -128,6 +129,7 @@ type Registry struct {
 	bad        map[key]struct{}
 	slashed    map[Element]uint64
 	overflows  uint64
+	round      uint64
 }
 
 func NewRegistry(cfg Config, nextHeight uint64) (*Registry, error) {
@@ -197,6 +199,9 @@ func (r *Registry) Recheck(tx TxHash) bool {
 		r.releaseLocked(tx)
 		return false
 	}
+	own := r.pending[k]
+	own.round = r.round
+	r.pending[k] = own
 	return true
 }
 
@@ -247,6 +252,12 @@ func (r *Registry) CommitBlock(height uint64, signals []Signal) ([]Evidence, err
 		r.committed[k] = included
 		r.releaseLocked(s.Tx)
 	}
+	for _, e := range r.pending {
+		if e.round < r.round {
+			r.releaseLocked(e.tx)
+		}
+	}
+	r.round++
 	r.nextHeight = height + 1
 	if epoch := r.nextHeight / r.cfg.EpochHeights; epoch != r.epoch {
 		r.epoch = epoch
@@ -345,7 +356,7 @@ func secret(prior entry, s Signal) (Element, bool) {
 func (r *Registry) recordLocked(s Signal) {
 	k := key{s.Epoch, s.Nullifier}
 	spends := append([]Element(nil), s.Spends...)
-	r.pending[k] = entry{tier: s.Tier, x: s.X, y: s.Y, tx: s.Tx, spends: spends}
+	r.pending[k] = entry{tier: s.Tier, x: s.X, y: s.Y, tx: s.Tx, spends: spends, round: r.round}
 	r.byTx[s.Tx] = k
 	for _, nf := range spends {
 		r.spends[nf] = s.Tx

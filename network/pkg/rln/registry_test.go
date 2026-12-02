@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"math/rand"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -47,11 +48,14 @@ func (b *budget) take() bool {
 
 func refuse() bool { return false }
 
-func commitEmpty(t *testing.T, r *Registry, from, to uint64) {
+func commitEmpty(t *testing.T, r *Registry, from, to uint64, recheck ...TxHash) {
 	t.Helper()
 	for h := from; h < to; h++ {
 		if _, err := r.CommitBlock(h, nil); err != nil {
 			t.Fatalf("empty block %d: %v", h, err)
+		}
+		for _, tx := range recheck {
+			r.Recheck(tx)
 		}
 	}
 }
@@ -236,7 +240,7 @@ func TestPreviousEpochDoubleSignalInAnEpochsLastBlockIsEvidenced(t *testing.T) {
 	if got, _ := r.Commit(pending, b.take); got != Admitted {
 		t.Fatalf("commit: got %v", got)
 	}
-	commitEmpty(t, r, 10, 19)
+	commitEmpty(t, r, 10, 19, pending.Tx)
 	conflicting := m.signal(0, 0, 2, small(2), 2)
 	evidence, err := r.CommitBlock(19, []Signal{conflicting})
 	if err != nil {
@@ -682,11 +686,11 @@ func TestExpiredPendingEntriesAreReleased(t *testing.T) {
 	if got, _ := r.Commit(s, b.take); got != Admitted {
 		t.Fatalf("commit: got %v", got)
 	}
-	commitEmpty(t, r, 0, 10)
+	commitEmpty(t, r, 0, 10, s.Tx)
 	if !r.Recheck(s.Tx) {
 		t.Fatalf("a previous epoch tag is still accepted")
 	}
-	commitEmpty(t, r, 10, 20)
+	commitEmpty(t, r, 10, 20, s.Tx)
 	if got := r.Stats(); got.Pending != 0 {
 		t.Fatalf("entries older than the previous epoch must be released, got %+v", got)
 	}
@@ -697,6 +701,82 @@ func TestExpiredPendingEntriesAreReleased(t *testing.T) {
 	reuse.Spends = []Element{small(500)}
 	if got := r.Peek(reuse); got != Fresh {
 		t.Fatalf("an expired entry must free its input nullifiers, got %v", got)
+	}
+}
+
+func TestEntriesNotRecheckedAreReleasedAtTheNextBlock(t *testing.T) {
+	r := newTestRegistry(t, testConfig(), 0)
+	rng := rand.New(rand.NewSource(21))
+	m, other := newMember(rng), newMember(rng)
+	var b budget
+	orphan := m.signal(0, 0, 0, small(1), 1)
+	orphan.Spends = []Element{small(500), small(501)}
+	kept := other.signal(0, 0, 0, small(1), 2)
+	for _, s := range []Signal{orphan, kept} {
+		if got, _ := r.Commit(s, b.take); got != Admitted {
+			t.Fatalf("commit: got %v", got)
+		}
+	}
+
+	if _, err := r.CommitBlock(0, nil); err != nil {
+		t.Fatalf("block 0: %v", err)
+	}
+	if !r.Recheck(kept.Tx) {
+		t.Fatalf("a rechecked transaction must be kept")
+	}
+	rebuilt := m.signal(0, 0, 1, small(2), 3)
+	rebuilt.Spends = orphan.Spends
+	if got := r.Peek(orphan); got != Rebroadcast {
+		t.Fatalf("until the next block the orphan still holds its entry, got %v", got)
+	}
+	if got := r.Peek(rebuilt); got != SpendConflict {
+		t.Fatalf("until the next block the orphan still holds its inputs, got %v", got)
+	}
+
+	if _, err := r.CommitBlock(1, nil); err != nil {
+		t.Fatalf("block 1: %v", err)
+	}
+	if got := r.Peek(orphan); got != Fresh {
+		t.Fatalf("an entry neither admitted nor rechecked since the last block must be released, got %v", got)
+	}
+	if got := r.Peek(rebuilt); got != Fresh {
+		t.Fatalf("the released orphan must free its input nullifiers for a rebuilt transaction, got %v", got)
+	}
+	if got := r.Stats().Pending; got != 1 {
+		t.Fatalf("the rechecked transaction must survive the sweep, got %d pending", got)
+	}
+	if _, err := r.CommitBlock(2, nil); err != nil || r.Stats().Pending != 0 {
+		t.Fatalf("a transaction not rechecked after block 1 must be released at block 2, got %v, %+v", err, r.Stats())
+	}
+}
+
+func TestCommitBlockConflictsPastTheBudgetSkipHashing(t *testing.T) {
+	const quota = 64
+	cfg := Config{EpochHeights: 10, BlockCap: 16, Quotas: []uint32{quota}, MaxPending: 64, MaxBlocked: 3 * quota * 16, BlacklistsPerBlock: 1}
+	r := newTestRegistry(t, cfg, 0)
+	rng := rand.New(rand.NewSource(22))
+	var b budget
+	members := make([]member, 9)
+	block := make([]Signal, len(members))
+	for i := range members {
+		members[i] = newMember(rng)
+		if got, _ := r.Commit(members[i].signal(0, 0, quota-1, small(1), uint64(i)), b.take); got != Admitted {
+			t.Fatalf("member %d commit: got %v", i, got)
+		}
+		block[i] = members[i].signal(0, 0, quota-1, small(2), uint64(100+i))
+	}
+	perDerivation := testing.AllocsPerRun(20, func() { Nullifier(A1(members[0].a0, 0, 1)) })
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	evidence, err := r.CommitBlock(0, block)
+	runtime.ReadMemStats(&after)
+	if err != nil || len(evidence) != len(members) {
+		t.Fatalf("every conflict must be evidenced, got %d, %v", len(evidence), err)
+	}
+	oneBlacklist := float64(2*quota) * perDerivation
+	if got := float64(after.Mallocs - before.Mallocs); got > oneBlacklist+float64(quota)*perDerivation {
+		t.Fatalf("conflicts past the blacklist budget must cost no hashing: %v allocations against %v for the one budgeted blacklist", got, oneBlacklist)
 	}
 }
 
