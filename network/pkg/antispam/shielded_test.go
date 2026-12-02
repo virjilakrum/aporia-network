@@ -25,7 +25,7 @@ func shareConfig() Config {
 	}
 	cfg.Registration = Share{Rate: 1, Burst: 4, Reserved: 1}
 	cfg.Withdrawal = Share{Rate: 1, Burst: 4, Reserved: 1}
-	cfg.Claim = Share{Rate: 1, Burst: 4, Reserved: 1}
+	cfg.ClaimsAndStaking = Share{Rate: 1, Burst: 4, Reserved: 1}
 	return cfg
 }
 
@@ -51,7 +51,7 @@ func fieldElement(t *testing.T, n int64) rln.Element {
 
 func testRegistry(t *testing.T) *rln.Registry {
 	t.Helper()
-	r, err := rln.NewRegistry(rln.Config{EpochHeights: 10, BlockCap: 4, Quotas: []uint32{3, 3, 3}, MaxPending: 16, MaxBlocked: 64}, 0)
+	r, err := rln.NewRegistry(rln.Config{EpochHeights: 10, BlockCap: 4, Quotas: []uint32{3, 3, 3}, MaxPending: 16, MaxBlocked: 64, MaxSlashed: 8}, 0)
 	if err != nil {
 		t.Fatalf("registry: %v", err)
 	}
@@ -114,8 +114,11 @@ func TestShieldedSharesAreIndependentOfOtherShares(t *testing.T) {
 	if admitted, _ := admitN(c, Request{IdentityID: "joiner", Known: true, Kind: KindRegistration}, 20); admitted != 4 {
 		t.Fatalf("registrations must keep their reserved share, got %d", admitted)
 	}
-	if admitted, _ := admitN(c, Request{IdentityID: "claimant", Known: true, Kind: KindClaim}, 20); admitted != 4 {
+	if admitted, _ := admitN(c, Request{IdentityID: "claimant", Known: true, Kind: KindClaim}, 2); admitted != 2 {
 		t.Fatalf("claims must keep their reserved share, got %d", admitted)
+	}
+	if admitted, _ := admitN(c, Request{IdentityID: "validator", Known: true, Kind: KindStaking}, 20); admitted != 2 {
+		t.Fatalf("staking must draw the rest of the claims and staking share, got %d", admitted)
 	}
 	if d := c.Admit(Request{IdentityID: "later", Known: true}); d != RejectGlobalFull {
 		t.Fatalf("reserved shares must not refill the transparent share, got %v", d)
@@ -150,8 +153,16 @@ func TestReservedSharesHoldUnderTrippedBreaker(t *testing.T) {
 	if admitted, _ := admitN(c, Request{IdentityID: "newcomer", Known: true, Kind: KindRegistration}, 20); admitted != 4 {
 		t.Fatalf("registrations from outside the secured set must be served under a tripped breaker, got %d", admitted)
 	}
-	if admitted, _ := admitN(c, Request{IdentityID: "claimant", Known: true, Kind: KindClaim}, 20); admitted != 4 {
+	for _, kind := range []Kind{KindRegistration, KindClaim, KindStaking} {
+		if d := c.Admit(Request{IdentityID: "fresh-key", Known: false, Kind: kind}); d != RejectBreakerTripped {
+			t.Fatalf("a tripped breaker must still shed unauthenticated kind %d, got %v", kind, d)
+		}
+	}
+	if admitted, _ := admitN(c, Request{IdentityID: "claimant", Known: true, Kind: KindClaim}, 2); admitted != 2 {
 		t.Fatalf("claims must be served under a tripped breaker, got %d", admitted)
+	}
+	if admitted, _ := admitN(c, Request{IdentityID: "validator", Known: true, Kind: KindStaking}, 20); admitted != 2 {
+		t.Fatalf("staking must be served under a tripped breaker from the claims and staking share, got %d", admitted)
 	}
 
 	clk.advance(2 * time.Second)
@@ -178,6 +189,26 @@ func TestReservedSharesHoldUnderTrippedBreaker(t *testing.T) {
 	}
 	if admitted, _ := takeN(c, ShieldedRequest{Tier: 0}, 20); admitted != 8 {
 		t.Fatalf("the base tier keeps its reserved share when membership state is unavailable, got %d", admitted)
+	}
+	if d := c.Admit(Request{IdentityID: "newcomer", Known: true, Kind: KindRegistration}); d != RejectBreakerTripped {
+		t.Fatalf("with membership state unavailable a tripped breaker must refuse registrations, got %v", d)
+	}
+}
+
+func TestReservedKindsStillDrawThePerAccountBucket(t *testing.T) {
+	clk := newFakeClock()
+	cfg := shareConfig()
+	cfg.Registration = Share{Rate: 1, Burst: 50, Reserved: 1}
+	c := NewController(cfg, clk.now)
+
+	if admitted, reject := admitN(c, Request{IdentityID: "joiner", Known: true, Kind: KindRegistration}, 30); admitted != int(cfg.BurstBase) || reject != RejectRateLimited {
+		t.Fatalf("one account must be held to its own bucket (burst %v) inside a larger share, got %d, last %v", cfg.BurstBase, admitted, reject)
+	}
+	if admitted, _ := admitN(c, Request{IdentityID: "other", Known: true, Kind: KindRegistration}, 30); admitted != int(cfg.BurstBase) {
+		t.Fatalf("a second account must get its own bucket from the same share, got %d", admitted)
+	}
+	if c.TrackedIdentities() != 2 {
+		t.Fatalf("both registering accounts must be tracked, got %d", c.TrackedIdentities())
 	}
 }
 
@@ -226,6 +257,8 @@ func TestShareConfigCannotFailOpen(t *testing.T) {
 		{Rate: math.NaN(), Burst: math.NaN(), Reserved: math.NaN()},
 		{Rate: math.Inf(1), Burst: 3, Reserved: math.NaN()},
 		{Rate: -5, Burst: -5, Reserved: -1},
+		{Rate: 1, Burst: math.Inf(1), Reserved: 1},
+		{Rate: 2, Burst: 4, Reserved: math.Inf(1)},
 	}
 	c := NewController(cfg, clk.now)
 	if !math.IsNaN(cfg.Tiers[0].Rate) {
@@ -239,18 +272,24 @@ func TestShareConfigCannotFailOpen(t *testing.T) {
 	if admitted, _ := takeN(c, ShieldedRequest{Tier: 2}, 10); admitted != 0 {
 		t.Fatalf("a negative share must admit nothing, got %d", admitted)
 	}
-	if admitted, _ := takeN(c, ShieldedRequest{Tier: 1}, 10); admitted != 3 {
-		t.Fatalf("an infinite rate must stay capped by the burst, got %d", admitted)
+	if admitted, _ := takeN(c, ShieldedRequest{Tier: 3}, 10); admitted != 0 {
+		t.Fatalf("an infinite burst must be treated as zero, got %d", admitted)
 	}
-	c.UpdateMempoolDepth(cfg.MempoolHiWater)
-	clk.advance(time.Second)
+	if admitted, _ := takeN(c, ShieldedRequest{Tier: 1}, 10); admitted != 3 {
+		t.Fatalf("the finite burst of an infinite rate share must still be served, got %d", admitted)
+	}
+	clk.advance(time.Hour)
 	if admitted, _ := takeN(c, ShieldedRequest{Tier: 1}, 10); admitted != 0 {
-		t.Fatalf("an infinite rate times a NaN reserve must not mint tokens under a tripped breaker, got %d", admitted)
+		t.Fatalf("an infinite rate must be treated as zero, never as unlimited, got %d after an hour", admitted)
 	}
-	c.UpdateMempoolDepth(cfg.MempoolLoWater)
-	clk.advance(time.Second)
-	if admitted, _ := takeN(c, ShieldedRequest{Tier: 1}, 10); admitted != 3 {
-		t.Fatalf("the share must recover after the reset instead of sticking at NaN, got %d", admitted)
+	if admitted, _ := takeN(c, ShieldedRequest{Tier: 3}, 10); admitted != 0 {
+		t.Fatalf("an infinite burst must stay zero after refills, got %d", admitted)
+	}
+
+	c.UpdateMempoolDepth(cfg.MempoolHiWater)
+	clk.advance(time.Hour)
+	if admitted, _ := takeN(c, ShieldedRequest{Tier: 4}, 10); admitted != 4 {
+		t.Fatalf("an infinite reserved fraction must be capped at the whole share under a tripped breaker, got %d", admitted)
 	}
 }
 
@@ -341,7 +380,7 @@ func TestConcurrentShieldedAdmissionIsRaceFree(t *testing.T) {
 				case 1:
 					c.TakeShielded(req)
 				case 2:
-					c.Admit(Request{IdentityID: "id" + strconv.Itoa(rng.Intn(16)), StakeFraction: 0.01, Known: true, Kind: Kind(rng.Intn(4))})
+					c.Admit(Request{IdentityID: "id" + strconv.Itoa(rng.Intn(16)), StakeFraction: 0.01, Known: rng.Intn(4) != 0, Kind: Kind(rng.Intn(5))})
 				case 3:
 					c.UpdateMempoolDepth(rng.Intn(10000))
 				case 4:

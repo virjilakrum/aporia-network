@@ -54,10 +54,10 @@ type Config struct {
 
 	MaxTrackedIdentities int
 
-	Tiers        []Share
-	Registration Share
-	Withdrawal   Share
-	Claim        Share
+	Tiers            []Share
+	Registration     Share
+	Withdrawal       Share
+	ClaimsAndStaking Share
 }
 
 type Share struct {
@@ -85,9 +85,9 @@ func DefaultConfig() Config {
 			{Rate: 300, Burst: 1200, Reserved: 0.25},
 			{Rate: 200, Burst: 800, Reserved: 0.25},
 		},
-		Registration: Share{Rate: 20, Burst: 80, Reserved: 1},
-		Withdrawal:   Share{Rate: 100, Burst: 400, Reserved: 1},
-		Claim:        Share{Rate: 20, Burst: 80, Reserved: 1},
+		Registration:     Share{Rate: 20, Burst: 80, Reserved: 1},
+		Withdrawal:       Share{Rate: 100, Burst: 400, Reserved: 1},
+		ClaimsAndStaking: Share{Rate: 20, Burst: 80, Reserved: 1},
 	}
 }
 
@@ -104,7 +104,7 @@ func (cfg Config) normalized() Config {
 	}
 	cfg.Registration = cfg.Registration.normalized()
 	cfg.Withdrawal = cfg.Withdrawal.normalized()
-	cfg.Claim = cfg.Claim.normalized()
+	cfg.ClaimsAndStaking = cfg.ClaimsAndStaking.normalized()
 	return cfg
 }
 
@@ -113,10 +113,10 @@ func (s Share) normalized() Share {
 }
 
 func finiteNonNegative(x float64) float64 {
-	if math.IsNaN(x) || x < 0 {
+	if math.IsNaN(x) || math.IsInf(x, 0) || x < 0 {
 		return 0
 	}
-	return math.Min(x, math.MaxFloat64)
+	return x
 }
 
 type Kind int
@@ -125,6 +125,7 @@ const (
 	KindGeneral Kind = iota
 	KindRegistration
 	KindClaim
+	KindStaking
 )
 
 type Request struct {
@@ -210,10 +211,10 @@ type Controller struct {
 	tripped           bool
 	registryAvailable bool
 
-	tiers        []shareBucket
-	registration shareBucket
-	withdrawal   shareBucket
-	claim        shareBucket
+	tiers            []shareBucket
+	registration     shareBucket
+	withdrawal       shareBucket
+	claimsAndStaking shareBucket
 }
 
 func NewController(cfg Config, clock func() time.Time) *Controller {
@@ -237,7 +238,7 @@ func NewController(cfg Config, clock func() time.Time) *Controller {
 		tiers:             tiers,
 		registration:      newShareBucket(cfg.Registration, now),
 		withdrawal:        newShareBucket(cfg.Withdrawal, now),
-		claim:             newShareBucket(cfg.Claim, now),
+		claimsAndStaking:  newShareBucket(cfg.ClaimsAndStaking, now),
 	}
 }
 
@@ -319,8 +320,9 @@ func (c *Controller) Admit(req Request) Decision {
 	if !ok {
 		return RejectUnknownShare
 	}
-	if c.tripped && share == nil {
-		if !c.registryAvailable || !req.Known || req.StakeFraction < c.cfg.TripMinStakeFraction {
+	if c.tripped {
+		authenticated := c.registryAvailable && req.Known
+		if !authenticated || (share == nil && req.StakeFraction < c.cfg.TripMinStakeFraction) {
 			return RejectBreakerTripped
 		}
 	}
@@ -364,8 +366,8 @@ func (c *Controller) kindShareLocked(k Kind) (*shareBucket, bool) {
 		return nil, true
 	case KindRegistration:
 		return &c.registration, true
-	case KindClaim:
-		return &c.claim, true
+	case KindClaim, KindStaking:
+		return &c.claimsAndStaking, true
 	default:
 		return nil, false
 	}
