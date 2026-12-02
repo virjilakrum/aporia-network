@@ -1,18 +1,18 @@
 use super::{Account, AccountId, StateError};
-use crate::crypto::merkle_tree::MerkleTree;
-use ark_ec::PairingEngine;
-use ark_ff::Field;
+use crate::state::merkle_tree::{MerkleTree, MerkleProof};
+use ark_ec::pairing::Pairing;
+use ark_ff::Zero;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use std::collections::HashMap;
 
 /// Global state structure
 #[derive(Clone)]
-pub struct State<E: PairingEngine> {
+pub struct State<E: Pairing> {
     /// Account states
     pub accounts: HashMap<AccountId, Account<E>>,
     
     /// State root
-    pub root: E::Fr,
+    pub root: E::ScalarField,
     
     /// State version
     pub version: u64,
@@ -24,16 +24,24 @@ pub struct State<E: PairingEngine> {
     pub timestamp: u64,
 }
 
-impl<E: PairingEngine> State<E> {
+impl<E: Pairing> State<E> {
     /// Create new state
     pub fn new() -> Self {
         Self {
             accounts: HashMap::new(),
-            root: E::Fr::zero(),
+            root: E::ScalarField::zero(),
             version: 0,
             block_height: 0,
             timestamp: 0,
         }
+    }
+
+    pub fn initialize(&mut self) -> Result<(), StateError> {
+        Ok(())
+    }
+
+    pub fn root(&self) -> E::ScalarField {
+        self.root
     }
 
     /// Get account by ID
@@ -55,8 +63,8 @@ impl<E: PairingEngine> State<E> {
     pub fn calculate_root(
         &self,
         modified_accounts: &HashMap<AccountId, Account<E>>,
-    ) -> Result<E::Fr, StateError> {
-        let mut merkle_tree = MerkleTree::new(256); // 256-bit security
+    ) -> Result<E::ScalarField, StateError> {
+        let mut merkle_tree = MerkleTree::<E>::new(256);
         
         // Add all accounts to Merkle tree
         for (id, account) in self.accounts.iter() {
@@ -103,8 +111,8 @@ impl<E: PairingEngine> State<E> {
         &self,
         id: &AccountId,
     ) -> Result<StateProof<E>, StateError> {
-        let mut merkle_tree = MerkleTree::new(256);
-        
+        let mut merkle_tree = MerkleTree::<E>::new(256);
+
         // Add all accounts to Merkle tree
         for (acc_id, account) in &self.accounts {
             let account_bytes = account.serialize()?;
@@ -124,8 +132,8 @@ impl<E: PairingEngine> State<E> {
 
     /// Verify state proof
     pub fn verify_proof(&self, proof: &StateProof<E>) -> Result<bool, StateError> {
-        let mut merkle_tree = MerkleTree::new(256);
-        
+        let merkle_tree = MerkleTree::<E>::new(256);
+
         if let Some(account) = &proof.account {
             let account_bytes = account.serialize()?;
             merkle_tree.verify_proof(
@@ -143,24 +151,26 @@ impl<E: PairingEngine> State<E> {
         let mut bytes = Vec::new();
         
         // Serialize metadata
-        self.version.serialize(&mut bytes)
+        self.version.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        self.block_height.serialize(&mut bytes)
+        self.block_height.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        self.timestamp.serialize(&mut bytes)
+        self.timestamp.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        self.root.serialize(&mut bytes)
+        self.root.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
         
         // Serialize accounts
-        (self.accounts.len() as u64).serialize(&mut bytes)
+        (self.accounts.len() as u64).serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
         
         for (id, account) in &self.accounts {
-            id.0.serialize(&mut bytes)
+            id.0.serialize_compressed(&mut bytes)
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
-            account.serialize(&mut bytes)
+            let account_bytes = account.serialize()?;
+            (account_bytes.len() as u64).serialize_compressed(&mut bytes)
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
+            bytes.extend_from_slice(&account_bytes);
         }
         
         Ok(bytes)
@@ -168,43 +178,38 @@ impl<E: PairingEngine> State<E> {
 
     /// Deserialize state
     pub fn deserialize(bytes: &[u8]) -> Result<Self, StateError> {
-        let mut offset = 0;
-        
-        // Deserialize metadata
-        let version: u64 = CanonicalDeserialize::deserialize(&bytes[offset..])
+        let mut cursor: &[u8] = bytes;
+
+        let version = u64::deserialize_compressed(&mut cursor)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        offset += std::mem::size_of::<u64>();
-        
-        let block_height: u64 = CanonicalDeserialize::deserialize(&bytes[offset..])
+        let block_height = u64::deserialize_compressed(&mut cursor)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        offset += std::mem::size_of::<u64>();
-        
-        let timestamp: u64 = CanonicalDeserialize::deserialize(&bytes[offset..])
+        let timestamp = u64::deserialize_compressed(&mut cursor)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        offset += std::mem::size_of::<u64>();
-        
-        let root: E::Fr = CanonicalDeserialize::deserialize(&bytes[offset..])
+        let root = E::ScalarField::deserialize_compressed(&mut cursor)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        offset += std::mem::size_of::<E::Fr>();
-        
-        // Deserialize accounts
-        let account_count: u64 = CanonicalDeserialize::deserialize(&bytes[offset..])
+
+        let account_count = u64::deserialize_compressed(&mut cursor)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        offset += std::mem::size_of::<u64>();
-        
+
         let mut accounts = HashMap::new();
         for _ in 0..account_count {
-            let id_bytes: Vec<u8> = CanonicalDeserialize::deserialize(&bytes[offset..])
+            let id_bytes = Vec::<u8>::deserialize_compressed(&mut cursor)
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
-            offset += id_bytes.len();
-            
-            let account: Account<E> = Account::deserialize(&bytes[offset..])
-                .map_err(|e| StateError::SerializationError(e.to_string()))?;
-            offset += account.serialized_size();
-            
+            let account_len = u64::deserialize_compressed(&mut cursor)
+                .map_err(|e| StateError::SerializationError(e.to_string()))? as usize;
+            if account_len > cursor.len() {
+                return Err(StateError::SerializationError(
+                    "Account length out of bounds".to_string(),
+                ));
+            }
+            let (account_slice, rest) = cursor.split_at(account_len);
+            let account = Account::deserialize(account_slice)?;
+            cursor = rest;
+
             accounts.insert(AccountId(id_bytes), account);
         }
-        
+
         Ok(Self {
             accounts,
             root,
@@ -217,7 +222,7 @@ impl<E: PairingEngine> State<E> {
 
 /// State update structure
 #[derive(Clone, Debug)]
-pub struct StateUpdate<E: PairingEngine> {
+pub struct StateUpdate<E: Pairing> {
     /// Block height
     pub block_height: u64,
     
@@ -228,20 +233,20 @@ pub struct StateUpdate<E: PairingEngine> {
     pub modified_accounts: HashMap<AccountId, Account<E>>,
     
     /// Previous state root
-    pub previous_root: E::Fr,
+    pub previous_root: E::ScalarField,
     
     /// New state root
-    pub new_root: E::Fr,
+    pub new_root: E::ScalarField,
 }
 
-impl<E: PairingEngine> StateUpdate<E> {
+impl<E: Pairing> StateUpdate<E> {
     /// Create new state update
     pub fn new(
         block_height: u64,
         timestamp: u64,
         modified_accounts: HashMap<AccountId, Account<E>>,
-        previous_root: E::Fr,
-        new_root: E::Fr,
+        previous_root: E::ScalarField,
+        new_root: E::ScalarField,
     ) -> Self {
         Self {
             block_height,
@@ -268,7 +273,7 @@ impl<E: PairingEngine> StateUpdate<E> {
 
 /// State proof structure
 #[derive(Clone, Debug)]
-pub struct StateProof<E: PairingEngine> {
+pub struct StateProof<E: Pairing> {
     /// Account ID
     pub account_id: AccountId,
     
@@ -276,17 +281,18 @@ pub struct StateProof<E: PairingEngine> {
     pub account: Option<Account<E>>,
     
     /// Merkle proof
-    pub merkle_proof: Vec<E::Fr>,
+    pub merkle_proof: MerkleProof<E>,
     
     /// State root
-    pub root: E::Fr,
+    pub root: E::ScalarField,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ark_bls12_381::Bls12_381;
-    use crate::crypto::keys::KeyPair;
+    use ark_ec::Group;
+    use ark_ff::Zero;
 
     #[test]
     fn test_state_creation() {
@@ -303,7 +309,7 @@ mod tests {
         
         let account = Account::new(
             id.clone(),
-            Bls12_381::G1Projective::prime_subgroup_generator(),
+            ark_bls12_381::G1Projective::generator(),
         );
         
         state.set_account(account.clone());
@@ -323,7 +329,7 @@ mod tests {
             let id = AccountId(vec![i]);
             let account = Account::new(
                 id.clone(),
-                Bls12_381::G1Projective::prime_subgroup_generator(),
+                ark_bls12_381::G1Projective::generator(),
             );
             modified_accounts.insert(id, account);
         }
@@ -339,7 +345,7 @@ mod tests {
         
         let account = Account::new(
             id.clone(),
-            Bls12_381::G1Projective::prime_subgroup_generator(),
+            ark_bls12_381::G1Projective::generator(),
         );
         state.set_account(account);
         
@@ -354,12 +360,12 @@ mod tests {
         
         let account = Account::new(
             id.clone(),
-            Bls12_381::G1Projective::prime_subgroup_generator(),
+            ark_bls12_381::G1Projective::generator(),
         );
         state.set_account(account);
         
         let bytes = state.serialize().unwrap();
-        let deserialized = State::deserialize(&bytes).unwrap();
+        let deserialized = State::<Bls12_381>::deserialize(&bytes).unwrap();
         
         assert_eq!(state.version, deserialized.version);
         assert_eq!(state.root, deserialized.root);
@@ -374,7 +380,7 @@ mod tests {
         let id = AccountId(vec![1, 2, 3]);
         let account = Account::new(
             id.clone(),
-            Bls12_381::G1Projective::prime_subgroup_generator(),
+            ark_bls12_381::G1Projective::generator(),
         );
         modified_accounts.insert(id, account);
         

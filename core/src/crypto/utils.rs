@@ -1,7 +1,7 @@
 use super::CryptoError;
-use ark_ec::PairingEngine;
-use ark_ff::Field;
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use ark_ec::pairing::Pairing;
+use ark_ec::Group;
+use ark_ff::{Field, PrimeField};
 use rand::Rng;
 use sha3::{Sha3_256, Digest};
 
@@ -17,27 +17,25 @@ impl CryptoUtils {
     }
 
     /// Hash to field element
-    pub fn hash_to_field<F: Field>(data: &[u8]) -> Result<F, CryptoError> {
+    pub fn hash_to_field<F: PrimeField>(data: &[u8]) -> Result<F, CryptoError> {
         let mut hasher = Sha3_256::new();
         hasher.update(data);
         let hash = hasher.finalize();
-        
-        F::from_random_bytes(&hash).ok_or_else(|| {
-            CryptoError::HashError("Failed to convert hash to field element".to_string())
-        })
+
+        Ok(F::from_le_bytes_mod_order(&hash))
     }
 
     /// Serialize field element to bytes
     pub fn serialize_field<F: Field>(field: &F) -> Result<Vec<u8>, CryptoError> {
         let mut bytes = Vec::new();
-        field.serialize(&mut bytes)
+        field.serialize_compressed(&mut bytes)
             .map_err(|e| CryptoError::ParameterError(format!("Serialization error: {}", e)))?;
         Ok(bytes)
     }
 
     /// Deserialize field element from bytes
     pub fn deserialize_field<F: Field>(bytes: &[u8]) -> Result<F, CryptoError> {
-        F::deserialize(bytes)
+        F::deserialize_compressed(bytes)
             .map_err(|e| CryptoError::ParameterError(format!("Deserialization error: {}", e)))
     }
 
@@ -53,26 +51,26 @@ impl CryptoUtils {
     }
 
     /// Generate commitment to field element
-    pub fn commit_to_field<E: PairingEngine>(
-        value: &E::Fr,
-        randomness: &E::Fr,
-    ) -> E::G1Projective {
-        let g = E::G1Projective::prime_subgroup_generator();
-        let h = E::G1Projective::prime_subgroup_generator().mul(E::Fr::from(2u32).into_repr());
+    pub fn commit_to_field<E: Pairing>(
+        value: &E::ScalarField,
+        randomness: &E::ScalarField,
+    ) -> E::G1 {
+        let g = E::G1::generator();
+        let h = E::G1::generator().mul_bigint(E::ScalarField::from(2u32).into_bigint());
         
-        g.mul(value.into_repr()) + h.mul(randomness.into_repr())
+        g.mul_bigint(value.into_bigint()) + h.mul_bigint(randomness.into_bigint())
     }
 
     /// Verify field element is in range [0, max)
-    pub fn verify_field_range<F: Field>(value: &F, max: &F) -> bool {
-        value < max
+    pub fn verify_field_range<F: PrimeField>(value: &F, max: &F) -> bool {
+        value.into_bigint() < max.into_bigint()
     }
 
     /// Generate zero-knowledge range proof
-    pub fn generate_range_proof<E: PairingEngine>(
-        value: &E::Fr,
-        max: &E::Fr,
-        randomness: &E::Fr,
+    pub fn generate_range_proof<E: Pairing>(
+        value: &E::ScalarField,
+        max: &E::ScalarField,
+        randomness: &E::ScalarField,
     ) -> Result<Vec<u8>, CryptoError> {
         // This is a placeholder for actual range proof implementation
         // In practice, you would use Bulletproofs or another range proof system
@@ -95,6 +93,8 @@ impl CryptoUtils {
 mod tests {
     use super::*;
     use ark_bls12_381::{Bls12_381, Fr};
+    use ark_ec::CurveGroup;
+    use ark_ff::Zero;
     use rand::thread_rng;
 
     #[test]
@@ -126,7 +126,7 @@ mod tests {
         let value = Fr::from(42u32);
         let randomness = Fr::from(123u32);
         let commitment = CryptoUtils::commit_to_field::<Bls12_381>(&value, &randomness);
-        assert!(commitment.is_in_correct_subgroup_assuming_on_curve());
+        assert!(commitment.into_affine().is_in_correct_subgroup_assuming_on_curve());
     }
 
     #[test]

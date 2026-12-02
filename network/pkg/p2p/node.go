@@ -7,10 +7,11 @@ import (
 
 	"github.com/aporia-zero/network/pkg/types"
 	"github.com/libp2p/go-libp2p"
-	"github.com/libp2p/go-libp2p-core/host"
-	"github.com/libp2p/go-libp2p-core/peer"
-	"github.com/libp2p/go-libp2p-core/protocol"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
+	drouting "github.com/libp2p/go-libp2p/p2p/discovery/routing"
 	"github.com/multiformats/go-multiaddr"
 	"go.uber.org/zap"
 )
@@ -235,7 +236,7 @@ func (n *Node) discoverPeers() {
 		case <-n.ctx.Done():
 			return
 		case <-ticker.C:
-			peers, err := n.dht.FindPeers(n.ctx, n.config.ProtocolID)
+			peers, err := drouting.NewRoutingDiscovery(n.dht).FindPeers(n.ctx, n.config.ProtocolID)
 			if err != nil {
 				n.logger.Error("Peer discovery failed", zap.Error(err))
 				continue

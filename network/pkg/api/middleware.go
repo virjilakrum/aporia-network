@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -232,6 +233,12 @@ func verifyToken(token string, authType AuthType) (bool, error) {
 		return false, fmt.Errorf("unsupported auth type")
 	}
 }
+
+var errAuthNotImplemented = errors.New("token verification is not implemented")
+
+func verifyBearerToken(token string) (bool, error) { return false, errAuthNotImplemented }
+func verifyAPIKey(token string) (bool, error)      { return false, errAuthNotImplemented }
+func verifyJWT(token string) (bool, error)         { return false, errAuthNotImplemented }
 
 func validateRequiredParams(c *gin.Context) error {
 	// Example validation - implement based on your needs

@@ -177,7 +177,7 @@ func TestProcessingTimeout(t *testing.T) {
 }
 
 func TestBatchValidation(t *testing.T) {
-	handler, validator := setupTransactionHandler(t)
+	handler, _ := setupTransactionHandler(t)
 
 	// Create transactions with dependencies
 	txs := []*types.Transaction{
@@ -204,7 +204,7 @@ func TestBatchValidation(t *testing.T) {
 	}
 }
 
-func TestConcurrentAccess(t *testing.T) {
+func TestHandlerConcurrentAccess(t *testing.T) {
 	handler, _ := setupTransactionHandler(t)
 
 	// Create test transactions

@@ -1,6 +1,5 @@
-use ark_ec::PairingEngine;
-use ark_ff::Field;
-use serde::{Serialize, Deserialize};
+use ark_ec::pairing::Pairing;
+use ark_ff::Zero;
 use std::collections::HashMap;
 
 /// Consensus configuration parameters
@@ -44,7 +43,7 @@ impl Default for ConsensusConfig {
 
 /// Consensus state representation
 #[derive(Clone, Debug)]
-pub struct ConsensusState<E: PairingEngine> {
+pub struct ConsensusState<E: Pairing> {
     /// Current epoch number
     pub epoch: u64,
     
@@ -52,22 +51,22 @@ pub struct ConsensusState<E: PairingEngine> {
     pub height: u64,
     
     /// Last block hash
-    pub last_block_hash: E::Fr,
+    pub last_block_hash: E::ScalarField,
     
     /// Current validator set root
-    pub validator_set_root: E::Fr,
+    pub validator_set_root: E::ScalarField,
     
     /// Epoch start time
     pub epoch_start: u64,
 }
 
-impl<E: PairingEngine> ConsensusState<E> {
+impl<E: Pairing> ConsensusState<E> {
     pub fn new() -> Self {
         Self {
             epoch: 0,
             height: 0,
-            last_block_hash: E::Fr::zero(),
-            validator_set_root: E::Fr::zero(),
+            last_block_hash: E::ScalarField::zero(),
+            validator_set_root: E::ScalarField::zero(),
             epoch_start: 0,
         }
     }
@@ -87,8 +86,8 @@ impl<E: PairingEngine> ConsensusState<E> {
 }
 
 /// Block structure
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Block<E: PairingEngine> {
+#[derive(Clone, Debug)]
+pub struct Block<E: Pairing> {
     /// Block height
     pub height: u64,
     
@@ -96,10 +95,10 @@ pub struct Block<E: PairingEngine> {
     pub timestamp: u64,
     
     /// Previous block hash
-    pub prev_hash: E::Fr,
+    pub prev_hash: E::ScalarField,
     
     /// Block hash
-    pub hash: E::Fr,
+    pub hash: E::ScalarField,
     
     /// Block producer
     pub producer: ValidatorId,
@@ -117,7 +116,7 @@ pub struct ValidatorId(pub Vec<u8>);
 
 /// Validator information
 #[derive(Clone, Debug)]
-pub struct Validator<E: PairingEngine> {
+pub struct Validator<E: Pairing> {
     /// Validator ID
     pub id: ValidatorId,
     
@@ -125,7 +124,7 @@ pub struct Validator<E: PairingEngine> {
     pub stake: u64,
     
     /// Identity commitment
-    pub identity_commitment: E::Fr,
+    pub identity_commitment: E::ScalarField,
     
     /// Last block produced
     pub last_block: u64,
@@ -136,7 +135,7 @@ pub struct Validator<E: PairingEngine> {
 
 /// Validator set management
 #[derive(Clone, Debug)]
-pub struct ValidatorSet<E: PairingEngine> {
+pub struct ValidatorSet<E: Pairing> {
     /// Active validators
     validators: HashMap<ValidatorId, Validator<E>>,
     
@@ -144,7 +143,7 @@ pub struct ValidatorSet<E: PairingEngine> {
     total_stake: u64,
 }
 
-impl<E: PairingEngine> ValidatorSet<E> {
+impl<E: Pairing> ValidatorSet<E> {
     pub fn new() -> Self {
         Self {
             validators: HashMap::new(),
@@ -186,23 +185,23 @@ pub struct ValidatorPerformance {
 }
 
 /// Zero-knowledge identity proof
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IdentityProof<E: PairingEngine> {
+#[derive(Clone, Debug)]
+pub struct IdentityProof<E: Pairing> {
     /// Proof data
     pub proof: Vec<u8>,
     
     /// Public inputs
-    pub public_inputs: Vec<E::Fr>,
+    pub public_inputs: Vec<E::ScalarField>,
 }
 
 /// Voting record
 #[derive(Clone, Debug)]
-pub struct Vote<E: PairingEngine> {
+pub struct Vote<E: Pairing> {
     /// Voter ID
     pub voter: ValidatorId,
     
     /// Block hash
-    pub block_hash: E::Fr,
+    pub block_hash: E::ScalarField,
     
     /// Vote signature
     pub signature: Vec<u8>,

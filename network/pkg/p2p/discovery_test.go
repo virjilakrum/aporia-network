@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p"
-	"github.com/libp2p/go-libp2p-core/host"
-	"github.com/libp2p/go-libp2p-core/peer"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -255,7 +255,7 @@ func TestDHTBootstrapping(t *testing.T) {
 
 	// Verify DHT is bootstrapped
 	assert.NotNil(t, discovery.dht)
-	routing, err := discovery.dht.GetRoutingTable()
+	routing := discovery.dht.RoutingTable()
 	require.NoError(t, err)
 	assert.Greater(t, routing.Size(), 0)
 }

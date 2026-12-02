@@ -141,7 +141,7 @@ func (v *TransactionValidator) validateSignature(tx *types.Transaction) error {
 		return errors.New("missing signature")
 	}
 
-	if !tx.VerifySignature() {
+	if !tx.Verify() {
 		return errors.New("invalid signature")
 	}
 

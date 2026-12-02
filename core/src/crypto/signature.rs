@@ -1,102 +1,95 @@
 use super::CryptoError;
-use ark_ec::PairingEngine;
-use ark_ff::Field;
+use ark_ec::pairing::Pairing;
+use ark_ec::Group;
+use ark_ff::{BigInteger, PrimeField};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-use sha3::{Sha3_256, Digest};
+use sha3::{Digest, Sha3_256};
+use std::marker::PhantomData;
 
-/// Digital signature scheme
-pub struct SignatureScheme<E: PairingEngine> {
-    /// Security parameter
+pub struct SignatureScheme<E: Pairing> {
     security_level: usize,
+    _engine: PhantomData<E>,
 }
 
-/// Signature structure
 #[derive(Clone, Debug)]
-pub struct Signature<E: PairingEngine> {
-    /// R component
-    pub r: E::G1Projective,
-    
-    /// S component
-    pub s: E::Fr,
+pub struct Signature<E: Pairing> {
+    pub r: E::G1,
+    pub s: E::ScalarField,
 }
 
-impl<E: PairingEngine> SignatureScheme<E> {
-    /// Create new signature scheme
+impl<E: Pairing> SignatureScheme<E> {
     pub fn new(security_level: usize) -> Result<Self, CryptoError> {
         if security_level < 128 {
             return Err(CryptoError::ParameterError(
-                "Security level must be at least 128 bits".to_string()
+                "Security level must be at least 128 bits".to_string(),
             ));
         }
 
-        Ok(Self { security_level })
+        Ok(Self {
+            security_level,
+            _engine: PhantomData,
+        })
     }
 
-    /// Sign message using private key
+    pub fn security_level(&self) -> usize {
+        self.security_level
+    }
+
     pub fn sign(
         &self,
         message: &[u8],
-        private_key: &E::Fr,
+        private_key: &E::ScalarField,
     ) -> Result<Signature<E>, CryptoError> {
-        // Generate random nonce
         let k = self.generate_nonce(message, private_key)?;
-        
-        // Compute R = kG
-        let g = E::G1Projective::prime_subgroup_generator();
-        let r = g.mul(k.into_repr());
-        
-        // Compute hash of message and R
+
+        let g = E::G1::generator();
+        let r = g.mul_bigint(k.into_bigint());
+
         let h = self.hash_message_and_point(message, &r)?;
-        
-        // Compute s = k - h * private_key
+
         let s = k - (h * private_key);
-        
+
         Ok(Signature { r, s })
     }
 
-    /// Verify signature using public key
     pub fn verify(
         &self,
         message: &[u8],
         signature: &Signature<E>,
-        public_key: &E::G1Projective,
+        public_key: &E::G1,
     ) -> Result<bool, CryptoError> {
-        // Compute hash of message and R
         let h = self.hash_message_and_point(message, &signature.r)?;
-        
-        // Verify equation: sG = R - hP
-        let g = E::G1Projective::prime_subgroup_generator();
-        let left = g.mul(signature.s.into_repr());
-        let right = signature.r - public_key.mul(h.into_repr());
-        
+
+        let g = E::G1::generator();
+        let left = g.mul_bigint(signature.s.into_bigint());
+        let right = signature.r - public_key.mul_bigint(h.into_bigint());
+
         Ok(left == right)
     }
 
-    /// Generate batch signature
     pub fn batch_sign(
         &self,
         messages: &[&[u8]],
-        private_key: &E::Fr,
+        private_key: &E::ScalarField,
     ) -> Result<Vec<Signature<E>>, CryptoError> {
-        messages.iter()
+        messages
+            .iter()
             .map(|msg| self.sign(msg, private_key))
             .collect()
     }
 
-    /// Verify batch signature
     pub fn batch_verify(
         &self,
         messages: &[&[u8]],
         signatures: &[Signature<E>],
-        public_key: &E::G1Projective,
+        public_key: &E::G1,
     ) -> Result<bool, CryptoError> {
         if messages.len() != signatures.len() {
             return Err(CryptoError::SignatureError(
-                "Number of messages and signatures must match".to_string()
+                "Number of messages and signatures must match".to_string(),
             ));
         }
 
-        // Verify all signatures
         for (msg, sig) in messages.iter().zip(signatures) {
             if !self.verify(msg, sig, public_key)? {
                 return Ok(false);
@@ -106,73 +99,66 @@ impl<E: PairingEngine> SignatureScheme<E> {
         Ok(true)
     }
 
-    /// Generate deterministic nonce (RFC 6979)
-    fn generate_nonce(&self, message: &[u8], private_key: &E::Fr) -> Result<E::Fr, CryptoError> {
+    fn generate_nonce(
+        &self,
+        message: &[u8],
+        private_key: &E::ScalarField,
+    ) -> Result<E::ScalarField, CryptoError> {
         let mut hasher = Sha3_256::new();
-        
-        // Add private key to hash
-        let pk_bytes = private_key.into_repr().to_bytes_le();
+
+        let pk_bytes = private_key.into_bigint().to_bytes_le();
         hasher.update(&pk_bytes);
-        
-        // Add message to hash
         hasher.update(message);
-        
-        // Generate nonce
+
         let hash = hasher.finalize();
-        
-        E::Fr::from_random_bytes(&hash).ok_or_else(|| {
-            CryptoError::SignatureError("Failed to generate nonce".to_string())
-        })
+
+        Ok(E::ScalarField::from_le_bytes_mod_order(&hash))
     }
 
-    /// Hash message and elliptic curve point
     fn hash_message_and_point(
         &self,
         message: &[u8],
-        point: &E::G1Projective,
-    ) -> Result<E::Fr, CryptoError> {
+        point: &E::G1,
+    ) -> Result<E::ScalarField, CryptoError> {
         let mut hasher = Sha3_256::new();
-        
-        // Add point coordinates to hash
-        let point_bytes = point.into_affine().into_repr().to_bytes_le();
+
+        let mut point_bytes = Vec::new();
+        point
+            .serialize_compressed(&mut point_bytes)
+            .map_err(|e| CryptoError::SignatureError(format!("Serialization error: {}", e)))?;
         hasher.update(&point_bytes);
-        
-        // Add message to hash
         hasher.update(message);
-        
-        // Generate field element
+
         let hash = hasher.finalize();
-        
-        E::Fr::from_random_bytes(&hash).ok_or_else(|| {
-            CryptoError::SignatureError("Failed to hash message and point".to_string())
-        })
+
+        Ok(E::ScalarField::from_le_bytes_mod_order(&hash))
     }
 }
 
-impl<E: PairingEngine> Signature<E> {
-    /// Serialize signature to bytes
+impl<E: Pairing> Signature<E> {
     pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
         let mut bytes = Vec::new();
-        
-        // Serialize R
-        self.r.serialize(&mut bytes)
+
+        self.r
+            .serialize_compressed(&mut bytes)
             .map_err(|e| CryptoError::SignatureError(format!("Failed to serialize R: {}", e)))?;
-        
-        // Serialize s
-        self.s.serialize(&mut bytes)
+
+        self.s
+            .serialize_compressed(&mut bytes)
             .map_err(|e| CryptoError::SignatureError(format!("Failed to serialize s: {}", e)))?;
-        
+
         Ok(bytes)
     }
 
-    /// Deserialize signature from bytes
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        let r = E::G1Projective::deserialize(bytes)
+        let mut cursor: &[u8] = bytes;
+
+        let r = E::G1::deserialize_compressed(&mut cursor)
             .map_err(|e| CryptoError::SignatureError(format!("Failed to deserialize R: {}", e)))?;
-        
-        let s = E::Fr::deserialize(&bytes[96..])
+
+        let s = E::ScalarField::deserialize_compressed(&mut cursor)
             .map_err(|e| CryptoError::SignatureError(format!("Failed to deserialize s: {}", e)))?;
-        
+
         Ok(Self { r, s })
     }
 }
@@ -181,19 +167,18 @@ impl<E: PairingEngine> Signature<E> {
 mod tests {
     use super::*;
     use ark_bls12_381::{Bls12_381, Fr};
+    use ark_std::UniformRand;
     use rand::thread_rng;
 
     #[test]
     fn test_signature_scheme() {
         let scheme = SignatureScheme::<Bls12_381>::new(128).unwrap();
         let message = b"test message";
-        
-        // Generate key pair
+
         let private_key = Fr::rand(&mut thread_rng());
-        let g = Bls12_381::G1Projective::prime_subgroup_generator();
-        let public_key = g.mul(private_key.into_repr());
-        
-        // Sign and verify
+        let g = <Bls12_381 as Pairing>::G1::generator();
+        let public_key = g.mul_bigint(private_key.into_bigint());
+
         let signature = scheme.sign(message, &private_key).unwrap();
         let valid = scheme.verify(message, &signature, &public_key).unwrap();
         assert!(valid);
@@ -202,20 +187,14 @@ mod tests {
     #[test]
     fn test_batch_signature() {
         let scheme = SignatureScheme::<Bls12_381>::new(128).unwrap();
-        let messages = vec![b"message1", b"message2", b"message3"];
-        
-        // Generate key pair
+        let messages: Vec<&[u8]> = vec![b"message1", b"message2", b"message3"];
+
         let private_key = Fr::rand(&mut thread_rng());
-        let g = Bls12_381::G1Projective::prime_subgroup_generator();
-        let public_key = g.mul(private_key.into_repr());
-        
-        // Batch sign and verify
-        let signatures = scheme.batch_sign(&messages.iter().map(|m| *m).collect::<Vec<_>>(), &private_key).unwrap();
-        let valid = scheme.batch_verify(
-            &messages.iter().map(|m| *m).collect::<Vec<_>>(),
-            &signatures,
-            &public_key
-        ).unwrap();
+        let g = <Bls12_381 as Pairing>::G1::generator();
+        let public_key = g.mul_bigint(private_key.into_bigint());
+
+        let signatures = scheme.batch_sign(&messages, &private_key).unwrap();
+        let valid = scheme.batch_verify(&messages, &signatures, &public_key).unwrap();
         assert!(valid);
     }
 
@@ -224,11 +203,11 @@ mod tests {
         let scheme = SignatureScheme::<Bls12_381>::new(128).unwrap();
         let message = b"test message";
         let private_key = Fr::rand(&mut thread_rng());
-        
+
         let signature = scheme.sign(message, &private_key).unwrap();
         let bytes = signature.to_bytes().unwrap();
-        let deserialized = Signature::from_bytes(&bytes).unwrap();
-        
+        let deserialized = Signature::<Bls12_381>::from_bytes(&bytes).unwrap();
+
         assert_eq!(signature.r, deserialized.r);
         assert_eq!(signature.s, deserialized.s);
     }

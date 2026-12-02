@@ -13,7 +13,10 @@ import (
 	"github.com/aporia-zero/network/pkg/mempool"
 	"github.com/aporia-zero/network/pkg/p2p"
 	"github.com/aporia-zero/network/pkg/types"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"gopkg.in/yaml.v2"
 )
 
@@ -181,8 +184,8 @@ func initAPIServer(config *Config, node *p2p.Node, pool *mempool.TransactionPool
 
 	// Create API services
 	services := &api.APIServices{
-		NodeService:        node,
-		TransactionService: pool,
+		NodeService:        nodeService{node},
+		TransactionService: transactionService{pool},
 	}
 
 	server, err := api.NewAPIServer(apiConfig, services)
@@ -205,12 +208,6 @@ func startServices(
 		return fmt.Errorf("starting P2P node: %w", err)
 	}
 	logger.Info("P2P node started")
-
-	// Start mempool
-	if err := pool.Start(); err != nil {
-		return fmt.Errorf("starting mempool: %w", err)
-	}
-	logger.Info("Mempool started")
 
 	// Start API server
 	if err := server.Start(); err != nil {
@@ -241,10 +238,6 @@ func waitForShutdown(
 	// Cancel context
 	cancel()
 
-	// Graceful shutdown timeout
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shutdownCancel()
-
 	// Shutdown services
 	logger.Info("Shutting down services...")
 
@@ -253,10 +246,7 @@ func waitForShutdown(
 			zap.Error(err))
 	}
 
-	if err := pool.Stop(); err != nil {
-		logger.Error("Error stopping mempool",
-			zap.Error(err))
-	}
+	pool.Stop()
 
 	if err := node.Stop(); err != nil {
 		logger.Error("Error stopping P2P node",
@@ -264,4 +254,57 @@ func waitForShutdown(
 	}
 
 	logger.Info("Shutdown complete")
+}
+
+type nodeService struct {
+	*p2p.Node
+}
+
+func (s nodeService) GetPeers() []types.Peer {
+	peers := s.Node.GetPeers()
+	result := make([]types.Peer, len(peers))
+	for i, p := range peers {
+		result[i] = types.Peer{
+			ID:       p.ID.String(),
+			Address:  p.AddrInfo.String(),
+			LastSeen: p.LastSeen(),
+		}
+	}
+	return result
+}
+
+func (s nodeService) AddPeer(addr string) error {
+	maddr, err := multiaddr.NewMultiaddr(addr)
+	if err != nil {
+		return err
+	}
+
+	info, err := peer.AddrInfoFromP2pAddr(maddr)
+	if err != nil {
+		return err
+	}
+
+	return s.Node.AddPeer(*info)
+}
+
+func (s nodeService) RemovePeer(id string) error {
+	peerID, err := peer.Decode(id)
+	if err != nil {
+		return err
+	}
+
+	s.Node.RemovePeer(peerID)
+	return nil
+}
+
+type transactionService struct {
+	*mempool.TransactionPool
+}
+
+func (s transactionService) SubmitTransaction(tx *types.Transaction) error {
+	return s.AddTransaction(tx)
+}
+
+func (s transactionService) GetPendingTransactions() ([]*types.Transaction, error) {
+	return s.TransactionPool.GetPendingTransactions(), nil
 }

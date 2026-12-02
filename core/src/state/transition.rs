@@ -1,14 +1,16 @@
 use super::{State, Account, AccountId, Transaction, TransactionType, StateError};
 use crate::crypto::signature::SignatureScheme;
-use ark_ec::PairingEngine;
-use ark_ff::Field;
+use ark_ec::pairing::Pairing;
+use ark_ec::Group;
+use ark_ff::{PrimeField, Zero};
+use sha3::Digest;
 use std::collections::HashMap;
 
 /// State transition result
 #[derive(Debug)]
-pub struct TransitionResult<E: PairingEngine> {
+pub struct TransitionResult<E: Pairing> {
     /// New state root
-    pub new_root: E::Fr,
+    pub new_root: E::ScalarField,
     
     /// Modified accounts
     pub modified_accounts: HashMap<AccountId, Account<E>>,
@@ -22,9 +24,9 @@ pub struct TransitionResult<E: PairingEngine> {
 
 /// Transaction log
 #[derive(Debug, Clone)]
-pub struct Log<E: PairingEngine> {
+pub struct Log<E: Pairing> {
     /// Event topic
-    pub topic: E::Fr,
+    pub topic: E::ScalarField,
     
     /// Event data
     pub data: Vec<u8>,
@@ -33,11 +35,11 @@ pub struct Log<E: PairingEngine> {
     pub block_number: u64,
     
     /// Transaction hash
-    pub transaction_hash: E::Fr,
+    pub transaction_hash: E::ScalarField,
 }
 
 /// State transition handler
-pub struct StateTransition<E: PairingEngine> {
+pub struct StateTransition<E: Pairing> {
     /// Signature scheme
     signature_scheme: SignatureScheme<E>,
     
@@ -45,7 +47,7 @@ pub struct StateTransition<E: PairingEngine> {
     min_computation: u64,
 }
 
-impl<E: PairingEngine> StateTransition<E> {
+impl<E: Pairing> StateTransition<E> {
     /// Create new state transition handler
     pub fn new() -> Result<Self, StateError> {
         Ok(Self {
@@ -156,7 +158,7 @@ impl<E: PairingEngine> StateTransition<E> {
         modified_accounts.insert(receiver.id.clone(), receiver);
 
         Ok(TransitionResult {
-            new_root: E::Fr::zero(), // Will be calculated later
+            new_root: E::ScalarField::zero(), // Will be calculated later
             modified_accounts,
             computation_used: self.calculate_computation_used(transaction)?,
             logs: Vec::new(),
@@ -192,7 +194,7 @@ impl<E: PairingEngine> StateTransition<E> {
         modified_accounts.insert(contract_id, contract_account);
 
         Ok(TransitionResult {
-            new_root: E::Fr::zero(), // Will be calculated later
+            new_root: E::ScalarField::zero(), // Will be calculated later
             modified_accounts,
             computation_used: self.calculate_computation_used(transaction)?,
             logs: Vec::new(),
@@ -241,7 +243,7 @@ impl<E: PairingEngine> StateTransition<E> {
         logs.extend(call_logs);
 
         Ok(TransitionResult {
-            new_root: E::Fr::zero(), // Will be calculated later
+            new_root: E::ScalarField::zero(), // Will be calculated later
             modified_accounts,
             computation_used: self.calculate_computation_used(transaction)?,
             logs,
@@ -279,7 +281,7 @@ impl<E: PairingEngine> StateTransition<E> {
         modified_accounts.insert(account_id.clone(), new_account);
 
         Ok(TransitionResult {
-            new_root: E::Fr::zero(), // Will be calculated later
+            new_root: E::ScalarField::zero(), // Will be calculated later
             modified_accounts,
             computation_used: self.calculate_computation_used(transaction)?,
             logs: Vec::new(),
@@ -320,7 +322,7 @@ impl<E: PairingEngine> StateTransition<E> {
         modified_accounts.insert(account.id.clone(), account);
 
         Ok(TransitionResult {
-            new_root: E::Fr::zero(), // Will be calculated later
+            new_root: E::ScalarField::zero(), // Will be calculated later
             modified_accounts,
             computation_used: self.calculate_computation_used(transaction)?,
             logs: Vec::new(),
@@ -354,20 +356,19 @@ impl<E: PairingEngine> StateTransition<E> {
         Ok(AccountId(hasher.finalize().to_vec()))
     }
 
-    fn compute_code_hash(&self, code: &[u8]) -> Result<E::Fr, StateError> {
+    fn compute_code_hash(&self, code: &[u8]) -> Result<E::ScalarField, StateError> {
         let mut hasher = sha3::Sha3_256::new();
         hasher.update(code);
         let hash = hasher.finalize();
 
-        E::Fr::from_random_bytes(&hash)
-            .ok_or_else(|| StateError::ValidationError("Invalid code hash".to_string()))
+        Ok(E::ScalarField::from_le_bytes_mod_order(&hash))
     }
 
     fn execute_contract_call(
         &self,
-        contract: &Account<E>,
-        transaction: &Transaction<E>,
-    ) -> Result<(HashMap<E::Fr, E::Fr>, Vec<Log<E>>), StateError> {
+        _contract: &Account<E>,
+        _transaction: &Transaction<E>,
+    ) -> Result<(HashMap<E::ScalarField, E::ScalarField>, Vec<Log<E>>), StateError> {
         // This is a placeholder for actual contract execution
         // In a real implementation, this would:
         // 1. Load and verify contract code
@@ -378,12 +379,12 @@ impl<E: PairingEngine> StateTransition<E> {
         Ok((HashMap::new(), Vec::new()))
     }
 
-    fn extract_public_key(&self, data: &[u8]) -> Result<E::G1Projective, StateError> {
+    fn extract_public_key(&self, _data: &[u8]) -> Result<E::G1, StateError> {
         // This is a placeholder for actual public key extraction
-        Ok(E::G1Projective::prime_subgroup_generator())
+        Ok(E::G1::generator())
     }
 
-    fn apply_account_updates(&self, account: &mut Account<E>, data: &[u8]) -> Result<(), StateError> {
+    fn apply_account_updates(&self, _account: &mut Account<E>, _data: &[u8]) -> Result<(), StateError> {
         // This is a placeholder for actual account updates
         Ok(())
     }
@@ -393,17 +394,24 @@ impl<E: PairingEngine> StateTransition<E> {
 mod tests {
     use super::*;
     use ark_bls12_381::{Bls12_381, Fr};
+    use ark_ec::Group;
+    use ark_ff::PrimeField;
+    use ark_std::UniformRand;
     use crate::crypto::signature::SignatureScheme;
     use rand::thread_rng;
 
+    fn sender_key() -> Fr {
+        Fr::from(42u64)
+    }
+
     fn setup_test_state() -> State<Bls12_381> {
         let mut state = State::new();
-        
+
         // Create test accounts with initial balance
         let sender_id = AccountId(vec![1]);
         let mut sender = Account::new(
             sender_id.clone(),
-            Bls12_381::G1Projective::prime_subgroup_generator(),
+            ark_bls12_381::G1Projective::generator().mul_bigint(sender_key().into_bigint()),
         );
         sender.balance = 1000;
         state.accounts.insert(sender_id, sender);
@@ -411,7 +419,7 @@ mod tests {
         let receiver_id = AccountId(vec![2]);
         let receiver = Account::new(
             receiver_id.clone(),
-            Bls12_381::G1Projective::prime_subgroup_generator(),
+            ark_bls12_381::G1Projective::generator(),
         );
         state.accounts.insert(receiver_id, receiver);
         
@@ -446,9 +454,8 @@ mod tests {
     fn test_transfer_transaction() {
         let state_transition = StateTransition::<Bls12_381>::new().unwrap();
         let state = setup_test_state();
-        let mut rng = thread_rng();
-        
-        let private_key = Fr::rand(&mut rng);
+
+        let private_key = sender_key();
         let tx = create_signed_transaction(
             TransactionType::Transfer,
             AccountId(vec![1]),
@@ -472,9 +479,8 @@ mod tests {
     fn test_deploy_contract() {
         let state_transition = StateTransition::<Bls12_381>::new().unwrap();
         let state = setup_test_state();
-        let mut rng = thread_rng();
-        
-        let private_key = Fr::rand(&mut rng);
+
+        let private_key = sender_key();
         let contract_code = vec![1, 2, 3, 4]; // Mock contract code
         let mut tx = Transaction::new(
             TransactionType::Deploy,
@@ -510,12 +516,12 @@ mod tests {
         let mut contract = Account::new_contract(
             contract_id.clone(),
             Fr::rand(&mut rng),
-            Bls12_381::G1Projective::prime_subgroup_generator(),
+            ark_bls12_381::G1Projective::generator(),
         );
         state.accounts.insert(contract_id.clone(), contract);
         
         // Create contract call transaction
-        let private_key = Fr::rand(&mut rng);
+        let private_key = sender_key();
         let tx = create_signed_transaction(
             TransactionType::Call,
             AccountId(vec![1]),
@@ -536,9 +542,8 @@ mod tests {
     fn test_create_account() {
         let state_transition = StateTransition::<Bls12_381>::new().unwrap();
         let state = setup_test_state();
-        let mut rng = thread_rng();
-        
-        let private_key = Fr::rand(&mut rng);
+
+        let private_key = sender_key();
         let new_account_id = AccountId(vec![4]);
         let tx = create_signed_transaction(
             TransactionType::CreateAccount,
@@ -561,9 +566,8 @@ mod tests {
     fn test_invalid_nonce() {
         let state_transition = StateTransition::<Bls12_381>::new().unwrap();
         let state = setup_test_state();
-        let mut rng = thread_rng();
-        
-        let private_key = Fr::rand(&mut rng);
+
+        let private_key = sender_key();
         let tx = create_signed_transaction(
             TransactionType::Transfer,
             AccountId(vec![1]),
@@ -581,9 +585,8 @@ mod tests {
     fn test_insufficient_balance() {
         let state_transition = StateTransition::<Bls12_381>::new().unwrap();
         let state = setup_test_state();
-        let mut rng = thread_rng();
-        
-        let private_key = Fr::rand(&mut rng);
+
+        let private_key = sender_key();
         let tx = create_signed_transaction(
             TransactionType::Transfer,
             AccountId(vec![1]),
@@ -601,9 +604,8 @@ mod tests {
     fn test_computation_used() {
         let state_transition = StateTransition::<Bls12_381>::new().unwrap();
         let state = setup_test_state();
-        let mut rng = thread_rng();
-        
-        let private_key = Fr::rand(&mut rng);
+
+        let private_key = sender_key();
         let tx = create_signed_transaction(
             TransactionType::Transfer,
             AccountId(vec![1]),
@@ -619,7 +621,7 @@ mod tests {
 }
 
 // Additional helper methods for StateTransition
-impl<E: PairingEngine> StateTransition<E> {
+impl<E: Pairing> StateTransition<E> {
     /// Validate block of transactions
     pub fn validate_block(
         &self,
@@ -695,7 +697,7 @@ impl<E: PairingEngine> StateTransition<E> {
         
         // Verify all account changes
         for (id, account) in &result.modified_accounts {
-            if new_state.get_account(id) != Some(account) {
+            if new_state.get_account(id).as_ref() != Some(account) {
                 return Ok(false);
             }
         }

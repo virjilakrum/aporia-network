@@ -1,7 +1,6 @@
 use super::StateError;
-use crate::crypto::keys::KeyPair;
-use ark_ec::PairingEngine;
-use ark_ff::Field;
+use ark_ec::pairing::Pairing;
+use ark_ff::Zero;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use std::collections::HashMap;
 
@@ -10,8 +9,8 @@ use std::collections::HashMap;
 pub struct AccountId(pub Vec<u8>);
 
 /// Account state
-#[derive(Clone, Debug)]
-pub struct Account<E: PairingEngine> {
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account<E: Pairing> {
     /// Account ID
     pub id: AccountId,
     
@@ -22,27 +21,27 @@ pub struct Account<E: PairingEngine> {
     pub balance: u64,
     
     /// Account public key
-    pub public_key: E::G1Projective,
+    pub public_key: E::G1,
     
     /// Account state root (for smart contracts)
-    pub state_root: E::Fr,
+    pub state_root: E::ScalarField,
     
     /// Account code hash (for smart contracts)
-    pub code_hash: Option<E::Fr>,
+    pub code_hash: Option<E::ScalarField>,
     
     /// Account storage
-    pub storage: HashMap<E::Fr, E::Fr>,
+    pub storage: HashMap<E::ScalarField, E::ScalarField>,
 }
 
-impl<E: PairingEngine> Account<E> {
+impl<E: Pairing> Account<E> {
     /// Create new account
-    pub fn new(id: AccountId, public_key: E::G1Projective) -> Self {
+    pub fn new(id: AccountId, public_key: E::G1) -> Self {
         Self {
             id,
             nonce: 0,
             balance: 0,
             public_key,
-            state_root: E::Fr::zero(),
+            state_root: E::ScalarField::zero(),
             code_hash: None,
             storage: HashMap::new(),
         }
@@ -51,15 +50,15 @@ impl<E: PairingEngine> Account<E> {
     /// Create new contract account
     pub fn new_contract(
         id: AccountId,
-        code_hash: E::Fr,
-        creator_key: E::G1Projective,
+        code_hash: E::ScalarField,
+        creator_key: E::G1,
     ) -> Self {
         Self {
             id,
             nonce: 0,
             balance: 0,
             public_key: creator_key,
-            state_root: E::Fr::zero(),
+            state_root: E::ScalarField::zero(),
             code_hash: Some(code_hash),
             storage: HashMap::new(),
         }
@@ -81,12 +80,12 @@ impl<E: PairingEngine> Account<E> {
     }
 
     /// Set storage value
-    pub fn set_storage(&mut self, key: E::Fr, value: E::Fr) {
+    pub fn set_storage(&mut self, key: E::ScalarField, value: E::ScalarField) {
         self.storage.insert(key, value);
     }
 
     /// Get storage value
-    pub fn get_storage(&self, key: &E::Fr) -> Option<E::Fr> {
+    pub fn get_storage(&self, key: &E::ScalarField) -> Option<E::ScalarField> {
         self.storage.get(key).copied()
     }
 
@@ -100,36 +99,36 @@ impl<E: PairingEngine> Account<E> {
         let mut bytes = Vec::new();
         
         // Serialize basic fields
-        self.id.0.serialize(&mut bytes)
+        self.id.0.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        self.nonce.serialize(&mut bytes)
+        self.nonce.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        self.balance.serialize(&mut bytes)
+        self.balance.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        self.public_key.serialize(&mut bytes)
+        self.public_key.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        self.state_root.serialize(&mut bytes)
+        self.state_root.serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
         
         // Serialize optional code hash
         if let Some(code_hash) = &self.code_hash {
-            true.serialize(&mut bytes)
+            true.serialize_compressed(&mut bytes)
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
-            code_hash.serialize(&mut bytes)
+            code_hash.serialize_compressed(&mut bytes)
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
         } else {
-            false.serialize(&mut bytes)
+            false.serialize_compressed(&mut bytes)
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
         }
         
         // Serialize storage
-        (self.storage.len() as u64).serialize(&mut bytes)
+        (self.storage.len() as u64).serialize_compressed(&mut bytes)
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
         
         for (key, value) in &self.storage {
-            key.serialize(&mut bytes)
+            key.serialize_compressed(&mut bytes)
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
-            value.serialize(&mut bytes)
+            value.serialize_compressed(&mut bytes)
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
         }
         
@@ -141,54 +140,54 @@ impl<E: PairingEngine> Account<E> {
         let mut offset = 0;
         
         // Deserialize basic fields
-        let id_bytes: Vec<u8> = CanonicalDeserialize::deserialize(&bytes[offset..])
+        let id_bytes: Vec<u8> = CanonicalDeserialize::deserialize_compressed(&bytes[offset..])
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        offset += id_bytes.serialized_size();
+        offset += id_bytes.serialized_size(ark_serialize::Compress::Yes);
         
-        let nonce: u64 = CanonicalDeserialize::deserialize(&bytes[offset..])
+        let nonce: u64 = CanonicalDeserialize::deserialize_compressed(&bytes[offset..])
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
         offset += std::mem::size_of::<u64>();
         
-        let balance: u64 = CanonicalDeserialize::deserialize(&bytes[offset..])
+        let balance: u64 = CanonicalDeserialize::deserialize_compressed(&bytes[offset..])
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
         offset += std::mem::size_of::<u64>();
         
-        let public_key: E::G1Projective = CanonicalDeserialize::deserialize(&bytes[offset..])
+        let public_key: E::G1 = CanonicalDeserialize::deserialize_compressed(&bytes[offset..])
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        offset += public_key.serialized_size();
+        offset += public_key.serialized_size(ark_serialize::Compress::Yes);
         
-        let state_root: E::Fr = CanonicalDeserialize::deserialize(&bytes[offset..])
+        let state_root: E::ScalarField = CanonicalDeserialize::deserialize_compressed(&bytes[offset..])
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
-        offset += state_root.serialized_size();
+        offset += state_root.serialized_size(ark_serialize::Compress::Yes);
         
         // Deserialize optional code hash
-        let has_code: bool = CanonicalDeserialize::deserialize(&bytes[offset..])
+        let has_code: bool = CanonicalDeserialize::deserialize_compressed(&bytes[offset..])
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
         offset += 1;
         
         let code_hash = if has_code {
-            let hash: E::Fr = CanonicalDeserialize::deserialize(&bytes[offset..])
+            let hash: E::ScalarField = CanonicalDeserialize::deserialize_compressed(&bytes[offset..])
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
-            offset += hash.serialized_size();
+            offset += hash.serialized_size(ark_serialize::Compress::Yes);
             Some(hash)
         } else {
             None
         };
         
         // Deserialize storage
-        let storage_len: u64 = CanonicalDeserialize::deserialize(&bytes[offset..])
+        let storage_len: u64 = CanonicalDeserialize::deserialize_compressed(&bytes[offset..])
             .map_err(|e| StateError::SerializationError(e.to_string()))?;
         offset += std::mem::size_of::<u64>();
         
         let mut storage = HashMap::new();
         for _ in 0..storage_len {
-            let key: E::Fr = CanonicalDeserialize::deserialize(&bytes[offset..])
+            let key: E::ScalarField = CanonicalDeserialize::deserialize_compressed(&bytes[offset..])
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
-            offset += key.serialized_size();
+            offset += key.serialized_size(ark_serialize::Compress::Yes);
             
-            let value: E::Fr = CanonicalDeserialize::deserialize(&bytes[offset..])
+            let value: E::ScalarField = CanonicalDeserialize::deserialize_compressed(&bytes[offset..])
                 .map_err(|e| StateError::SerializationError(e.to_string()))?;
-            offset += value.serialized_size();
+            offset += value.serialized_size(ark_serialize::Compress::Yes);
             
             storage.insert(key, value);
         }
@@ -209,12 +208,14 @@ impl<E: PairingEngine> Account<E> {
 mod tests {
     use super::*;
     use ark_bls12_381::Bls12_381;
+    use ark_ec::Group;
+    use ark_std::UniformRand;
     use rand::thread_rng;
 
     #[test]
     fn test_account_creation() {
         let id = AccountId(vec![1, 2, 3]);
-        let g = Bls12_381::G1Projective::prime_subgroup_generator();
+        let g = ark_bls12_381::G1Projective::generator();
         let account = Account::<Bls12_381>::new(id.clone(), g);
         
         assert_eq!(account.id, id);
@@ -226,8 +227,8 @@ mod tests {
     #[test]
     fn test_contract_account() {
         let id = AccountId(vec![1, 2, 3]);
-        let g = Bls12_381::G1Projective::prime_subgroup_generator();
-        let code_hash = Bls12_381::Fr::rand(&mut thread_rng());
+        let g = ark_bls12_381::G1Projective::generator();
+        let code_hash = ark_bls12_381::Fr::rand(&mut thread_rng());
         
         let account = Account::<Bls12_381>::new_contract(id.clone(), code_hash, g);
         assert!(account.is_contract());
@@ -237,7 +238,7 @@ mod tests {
     #[test]
     fn test_account_balance() {
         let id = AccountId(vec![1, 2, 3]);
-        let g = Bls12_381::G1Projective::prime_subgroup_generator();
+        let g = ark_bls12_381::G1Projective::generator();
         let mut account = Account::<Bls12_381>::new(id, g);
         
         // Test balance updates
@@ -251,11 +252,11 @@ mod tests {
     #[test]
     fn test_account_storage() {
         let id = AccountId(vec![1, 2, 3]);
-        let g = Bls12_381::G1Projective::prime_subgroup_generator();
+        let g = ark_bls12_381::G1Projective::generator();
         let mut account = Account::<Bls12_381>::new(id, g);
         
-        let key = Bls12_381::Fr::from(1u32);
-        let value = Bls12_381::Fr::from(42u32);
+        let key = ark_bls12_381::Fr::from(1u32);
+        let value = ark_bls12_381::Fr::from(42u32);
         
         account.set_storage(key, value);
         assert_eq!(account.get_storage(&key), Some(value));
@@ -264,19 +265,19 @@ mod tests {
     #[test]
     fn test_account_serialization() {
         let id = AccountId(vec![1, 2, 3]);
-        let g = Bls12_381::G1Projective::prime_subgroup_generator();
+        let g = ark_bls12_381::G1Projective::generator();
         let mut account = Account::<Bls12_381>::new(id, g);
         
         // Add some data
         account.update_balance(100).unwrap();
         account.set_storage(
-            Bls12_381::Fr::from(1u32),
-            Bls12_381::Fr::from(42u32)
+            ark_bls12_381::Fr::from(1u32),
+            ark_bls12_381::Fr::from(42u32)
         );
         
         // Test serialization/deserialization
         let bytes = account.serialize().unwrap();
-        let deserialized = Account::deserialize(&bytes).unwrap();
+        let deserialized = Account::<Bls12_381>::deserialize(&bytes).unwrap();
         
         assert_eq!(account.id.0, deserialized.id.0);
         assert_eq!(account.balance, deserialized.balance);

@@ -133,7 +133,6 @@ func TestConcurrentAccess(t *testing.T) {
 }
 
 func TestTransactionValidation(t *testing.T) {
-	pool, _ := NewTransactionPool(DefaultPoolConfig())
 	validator := NewTransactionValidator(DefaultValidationConfig())
 
 	tests := []struct {
