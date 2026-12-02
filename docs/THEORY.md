@@ -53,7 +53,7 @@ Network. Partial synchrony: after an unknown global stabilization time GST, mess
 Time. Blocks have heights. Epochs are defined by height, `epoch(h) = floor(h / H_e)`. Roots are checkpointed every `H_r` heights, with `H_r` dividing `H_e`; a root is accepted if it was checkpointed within the last `W_h` heights, with `W_h <= H_e`. Counting in heights instead of wall clock time removes clock skew from quota accounting and makes every bound in section 6.5 deterministic.
 
 Cryptographic assumptions.
-- `H_tag` is Poseidon with per use domain tags, efficient inside the proof system.
+- `H_tag` is Poseidon over the BN254 scalar field with the circomlib parameters, efficient inside the proof system. The domain tag goes in the capacity element (the initial state of the permutation), so tagging costs no constraints; a tag is the ASCII string `aporia/<tag>` read as a big endian integer. The node computes `H_a1` and `H_rln` this way with go-iden3-crypto, pinned by test vectors, and the circuits must match.
 - The initial proof system is Groth16 over BN254: knowledge sound, perfectly zero knowledge, with mature RLN and note circuit tooling, and a per circuit setup (section 8.7). BN254 gives roughly 100 bits of classical security after recent number field sieve improvements, and it is not post quantum sound, so it is a starting point with a planned migration (section 8.5), not a long term choice.
 - Validator signatures start as CometBFT's Ed25519, with a migration path to ML-DSA (section 8.5).
 - Note encryption uses X-Wing, a hybrid of X25519 and ML-KEM-768 that is secure if either component is secure.
@@ -134,6 +134,12 @@ Each of the `k_t` messages a member may send in epoch `e` has its own nullifier,
 
 Recheck: after each block the node re-validates only conditions that depend on committed state: the epoch and both roots are still accepted, no input nullifier was committed, `nf_rln` is not blacklisted, and `(e, nf_rln)` was not committed by a different transaction. It verifies no proof, consumes no token, and does not mistake the transaction's own pending entry for a duplicate. If a committed transaction used the same `(e, nf_rln)` with a different `x`, the pair is a verified double signal, so the node also emits slashing evidence and blacklists the recovered `a0`, as in step 3. A transaction that fails recheck, or that expires from the mempool, is evicted and its pending entries are released.
 
+Preconditions. The registry in `network/pkg/rln` implements steps 3 and 7, the pending part of step 4, and the RLN part of recheck; the controller in `network/pkg/antispam` implements the gate of step 5 and the token of step 7. They trust their caller for the rest, as the controller trusts authentication (section 7):
+- a transaction reaches the registry's commit only after the stateless checks of step 2, the lookup of committed spend nullifiers in state (step 4) and the proof verification of step 6, so a commit that meets the same `(e, nf_rln)` with a different `x` treats the pair as a verified double signal;
+- committed state does not change between the caller's lookups and the commit, which holds when CheckTx and block commits are serialized, as under CometBFT's mempool lock;
+- during recheck the caller checks the roots and the committed spend nullifiers itself and releases the entries of any transaction it evicts or expires.
+Before acting on a recovered `a0` the registry checks that `H_rln(H_a1(a0, e, j)) = nf_rln` for some `j < k_t`, so shares that do not lie on one member's line yield no evidence and block nothing.
+
 Transparent lane: the same steps with the per account bucket of section 7 instead of the RLN checks in steps 3 and 6.
 
 Why this order.
@@ -147,7 +153,7 @@ Block execution. CheckTx is advisory, because each node has its own mempool and 
 - A block contains at most `C_block` shielded transactions, and at most `C_t` from tier `t`, where the caps of all tiers other than the base tier sum to at most `C_block - C_base`, so that `C_base` places are always left for the base tier; these are block validity rules. A proposer can still leave those places empty (section 9).
 - The committed RLN nullifier set covers the current and previous epoch only, so it has at most `2 * C_block * H_e` entries. With `C_block = 1000` and `H_e = 600` that is 1.2 million entries, about 125 MB of raw data and roughly twice that with index overhead, kept in the application database.
 - Pending entries are bounded by the mempool's capacity, and the verified cache and the blacklist (`3 * k_t` entries per slashed member, kept for at most two epochs) have fixed caps.
-- The mempool's wall clock token bucket remains as a local guard against floods between blocks. When it is exhausted the node refuses new transactions with a retry signal; nothing in the shielded lane halts.
+- The mempool's wall clock token buckets (one per share, section 7) remain as a local guard against floods between blocks. When a share's bucket is exhausted the node refuses new transactions of that share with a retry signal; nothing in the shielded lane halts.
 
 6.6 Spam cost. Sustaining `F` committed shielded transactions per block needs at least `F * H_e / k_max` memberships, each costing a bond or a credential, so the cost is linear in `F`. Exceeding a quota is not merely refused; it forfeits at least half the bond. An attacker who stays within quota cannot be slashed, so the defense against in quota saturation is the per tier share: saturating tier `t` for a whole epoch needs `C_t * H_e / k_t` memberships of that tier and locks `C_t * H_e * B_t / k_t` in bonds, which sets the minimum bond for a target attack budget, while the reserved base tier share keeps personhood members served regardless. A member can spend up to `2 * k_t` around an epoch boundary (unused previous epoch slots plus the current ones); this burst is bounded and accepted. What RLN does not bound is the cost of verifying invalid proofs, because an invalid proof has no valid nullifier to punish; that cost is bounded by the peer limits of step 1 and must be measured (section 12).
 
@@ -157,18 +163,20 @@ Block execution. CheckTx is advisory, because each node has its own mempool and 
 
 ## 7. Aggregate limits and the transparent lane
 
-The aggregate layer is the admission controller in `network/pkg/antispam`, extended by this specification.
+The aggregate layer is the admission controller in `network/pkg/antispam`, extended by this specification. The mempool budget is a set of token buckets, one per share, and no share draws from another share's bucket, so traffic in one share cannot exhaust another share's budget. The node's total budget is the sum of its shares.
 
 Implemented and tested:
-- a global token bucket at `R_global` with burst `G`;
-- a circuit breaker with hysteresis: it trips when mempool depth reaches `H_hi` and resets at `H_lo`, with `H_lo < H_hi` (a configuration with `H_lo >= H_hi` degrades to a single threshold at `H_hi`); while tripped the transparent lane serves only authenticated accounts at or above a stake threshold;
+- the general share of the transparent lane: a token bucket at `R_global` with burst `G` (the global bucket of v1), drawn only by general transparent traffic;
+- one share per tier of the shielded lane, and one reserved share each for leaf registrations, for withdrawals, and for slashing claims and staking; each share has a rate, a burst and a reserved fraction;
+- a circuit breaker with hysteresis: it trips when mempool depth reaches `H_hi` and resets at `H_lo`, with `H_lo < H_hi` (a configuration with `H_lo >= H_hi` degrades to a single threshold at `H_hi`); while tripped, general transparent traffic is served only for authenticated accounts at or above a stake threshold, and every other share is held to its reserved fraction of its rate and burst instead of being shed by rank; the defaults reserve the whole share of the base tier, registrations, withdrawals and claims, so personhood members, who sit in the base tier, are never the first to lose service;
 - a fail closed fallback when membership state is unavailable (`SetRegistryAvailable(false)` in the code): every account gets the base bucket, the breaker trips earlier, and the stake threshold exception is withdrawn;
-- for the transparent lane, a per account bucket for authenticated accounts (the known flag) with a floor `r_base` and a ceiling `r_max`; buckets are created only for admitted accounts, and when the tracked set is full, buckets that have refilled to capacity are evicted, which loses nothing because a full bucket equals a fresh one; requests without authentication share one base bucket, as defense in depth for a caller that skips the state check of section 6.1.
+- for the transparent lane, a per account bucket for authenticated accounts (the known flag) with a floor `r_base` and a ceiling `r_max`; buckets are created only for admitted accounts, and when the tracked set is full, buckets that have refilled to capacity are evicted, which loses nothing because a full bucket equals a fresh one; requests without authentication share one base bucket, as defense in depth for a caller that skips the state check of section 6.1; registrations and claims draw the account's bucket and their reserved share instead of `R_global`;
+- the shielded lane and withdrawals use no per account bucket, because a bucket key would be a stable identifier: a shielded request carries only its tier, or the withdrawal flag, and the per member limit is enforced by RLN; the gate of step 5 (`CheckShielded`) consumes nothing, and the token (`TakeShielded`) is taken inside the registry's atomic commit of step 7;
+- share configurations are sanitized (a NaN or negative rate, burst or reserved fraction becomes zero, an infinite rate or burst is capped, a reserved fraction above one becomes one), so token arithmetic never produces NaN.
 
 Specified, not implemented:
-- the budget is divided into shares per lane and per tier, with reserved shares for the base tier, for leaf registrations, for withdrawals, and for slashing claims and staking; each share is enforced per block in consensus (section 6.5) and per second in the mempool;
-- while the breaker is tripped each tier is held to its reserved share instead of being shed by rank, so personhood members, who sit in the base tier, are never the first to lose service;
-- the shielded lane uses no per account bucket, because a bucket key would be a stable identifier; its per member limit is enforced by RLN.
+- the per block shares of section 6.5, enforced in consensus;
+- lending unused capacity between shares; today the capacity of an idle share is not available to a busy one.
 
 Authentication precondition. The controller trusts the account, the known flag and the stake value it is handed, so the caller must run the state check of section 6.1 and read balances, registration and stake from state, never from the sender's claim.
 
@@ -238,7 +246,7 @@ With zero fees, ordering is the only price left, so the incentive to extract val
 |---|---|---|---|
 | Per member admission | `k_t` per epoch, `k_t <= k_max` | slashing of at least half the bond on double signal | blacklist a slashed member's nullifiers for three epochs |
 | Block admission | `C_block` shielded transactions per block, `C_t` per tier, `C_base` places kept for the base tier | reserved shares for the base tier, registrations, withdrawals and claims | transactions wait in the mempool for a later block |
-| Mempool admission | `R_global`, burst `G` | breaker trips at depth `H_hi`, resets at `H_lo` | reject with a retry signal, never fail open |
+| Mempool admission | one bucket per share: `R_global` with burst `G` for general transparent traffic, one per tier, one each for registrations, withdrawals and claims | breaker trips at depth `H_hi`, resets at `H_lo`, and holds each share to its reserved fraction | reject with a retry signal, never fail open |
 | Committed RLN nullifiers | `2 * C_block * H_e` entries | per block caps make overflow impossible | entries older than the previous epoch are pruned |
 | Verification work | per peer budgets, verified cache | peer scoring and disconnection | prefer known peers under load |
 | Membership | bond `B_t`, or one per personhood credential with chip authentication | issuer revocation | freeze the revoked issuer group's memberships |
@@ -276,15 +284,15 @@ These targets are acceptance thresholds for a reference implementation that does
 
 ## 14. Status of the code
 
-Verified on 2026-12-02 on branch `aporia/theory-and-gaps`.
+Verified on 2026-12-02.
 
-1. Aggregate admission: the controller in `network/pkg/antispam` implements the global bucket, the breaker, the fail closed fallback, per account buckets for authenticated accounts with eviction of full buckets, and a shared bucket for unauthenticated requests, with regression tests that pass under the race detector. Per lane and per tier shares and the state check of section 6.1 are specified, not implemented.
-2. RLN registry, share recovery, blacklist and slashing (sections 6.2 to 6.5): specified, not implemented; pinned by a skipped test.
-3. Shielded lane gate in the controller (section 7): specified, not implemented; pinned by a skipped test.
-4. Admission wiring: the live path today is the API's transaction submission in `network/cmd/main.go`, which calls `mempool.TransactionPool.AddTransaction`; that function checks only pool size, transaction size and duplicates, with no authentication and no call to the controller. `mempool.TransactionHandler` returns "not implemented" for every call, and there is no CometBFT dependency yet. Pinned by a skipped test.
+1. Aggregate admission: the controller in `network/pkg/antispam` implements the shares of section 7 (the general transparent share at `R_global`, one share per shielded tier, and reserved shares for registrations, withdrawals and claims), the breaker that holds each share to its reserved fraction, the fail closed fallback, per account buckets for authenticated accounts with eviction of full buckets, and a shared bucket for unauthenticated requests, with regression tests that pass under the race detector. The state check of section 6.1 and the per block shares of section 6.5 are specified, not implemented.
+2. RLN registry, share recovery, blacklist and slashing evidence (sections 6.2 to 6.5): implemented in `network/pkg/rln` under the preconditions of section 6.4. Share recovery uses `math/big` and rejects non canonical field elements, `x = 0` and `x1 = x2`; every field element in the registry is a canonical 32 byte encoding, so a second encoding of one nullifier cannot make a second key. The epoch registry peeks without recording, commits atomically with the token under its lock (pending entry, pending input nullifiers, one token for any number of copies of one share, nothing recorded or consumed on any rejection), rechecks without verifying or consuming and without counting a transaction's own entry, emits evidence on a committed different `x`, releases evicted or expired entries, and keeps only the current and previous epoch. Bounds: pending entries are capped, the blacklist is capped at no less than `3 * k_t` entries and each entry is dropped once its epoch is older than the previous epoch, per tier quotas are at most 1024 so a blacklist stays cheap to compute, and a block commit rejects more than `C_block` entries, out of order heights, tags outside the accepted epochs and reused nullifiers without changing state, so the committed set never exceeds `2 * C_block * H_e`. Not implemented: proof verification and the verified cache (inputs to the registry), persistence of committed entries, the committed blacklist that slashing claims define in block execution, and the slashing claim transaction itself.
+3. Shielded lane gate in the controller (section 7): implemented (`CheckShielded` for step 5, `TakeShielded` as the token of step 7), with no account identifier in a shielded request.
+4. Admission wiring: the live path today is the API's transaction submission in `network/cmd/main.go`, which calls `mempool.TransactionPool.AddTransaction`; that function checks only pool size, transaction size and duplicates, with no authentication and no call to the controller. `mempool.TransactionHandler` returns "not implemented" for every call, and there is no CometBFT dependency yet. No live path calls the RLN registry or the shielded gate yet. Pinned by a skipped test.
 5. Spend statement, membership circuit and X-Wing note encryption (section 8): specified, not implemented. The 2024 toy circuits were removed when the build was repaired; the 2024 placeholder cipher in `core/src/crypto/encryption.rs` (a byte XOR) is still present and must not be used.
 6. Consensus: delegated to CometBFT (section 5). The 2024 consensus code in `core` is a dormant prototype and not part of v2.
-7. Build health: `cargo build` and `cargo test` pass in `core` (46 tests). `go build ./...` and `go vet ./...` pass in `network`. Where tests may bind local ports, `go test ./...` passes for `pkg/antispam` and fails 32 top level tests in `pkg/api` (8), `pkg/mempool` (10) and `pkg/p2p` (14); in a sandbox that forbids binding, more of them fail (45). The failures come from logic that is missing or that does not match the tests, and were left failing rather than faked.
+7. Build health: `cargo build` and `cargo test` pass in `core` (46 tests). `go build ./...` and `go vet ./...` pass in `network`. Where tests may bind local ports, `go test ./...` passes for `pkg/antispam` and `pkg/rln` and fails 32 top level tests in `pkg/api` (8), `pkg/mempool` (10) and `pkg/p2p` (14); in a sandbox that forbids binding, more of them fail (45). The failures come from logic that is missing or that does not match the tests, and were left failing rather than faked.
 
 ## References
 
