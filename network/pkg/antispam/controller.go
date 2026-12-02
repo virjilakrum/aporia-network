@@ -83,8 +83,10 @@ type Request struct {
 }
 
 type bucket struct {
-	tokens float64
-	last   time.Time
+	tokens   float64
+	last     time.Time
+	rate     float64
+	capacity float64
 }
 
 func (b *bucket) refill(now time.Time, rate, capacity float64) {
@@ -97,6 +99,16 @@ func (b *bucket) refill(now time.Time, rate, capacity float64) {
 		b.tokens = capacity
 	}
 	b.last = now
+	b.rate = rate
+	b.capacity = capacity
+}
+
+func (b *bucket) fullAt(now time.Time) bool {
+	elapsed := now.Sub(b.last).Seconds()
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return b.tokens+elapsed*b.rate >= b.capacity
 }
 
 type Controller struct {
@@ -106,6 +118,7 @@ type Controller struct {
 	mu                sync.Mutex
 	identities        map[string]*bucket
 	overflow          bucket
+	unregistered      bucket
 	global            bucket
 	mempoolDepth      int
 	tripped           bool
@@ -123,6 +136,7 @@ func NewController(cfg Config, clock func() time.Time) *Controller {
 		clock:             clock,
 		identities:        make(map[string]*bucket),
 		overflow:          bucket{tokens: cfg.BurstBase, last: now},
+		unregistered:      bucket{tokens: cfg.BurstBase, last: now},
 		global:            bucket{tokens: cfg.GlobalBurst, last: now},
 		registryAvailable: true,
 	}
@@ -211,8 +225,8 @@ func (c *Controller) Admit(req Request) Decision {
 	rate := c.identityRate(req.StakeFraction, req.Known)
 	capacity := c.identityBurst(req.StakeFraction, req.Known)
 
-	b, kind := c.resolveBucketLocked(req.IdentityID, now, capacity)
-	if kind == bucketOverflow {
+	b, kind := c.resolveBucketLocked(req.IdentityID, req.Known, now, capacity)
+	if kind == bucketShared {
 		rate = c.cfg.RateBase
 		capacity = c.cfg.BurstBase
 	}
@@ -240,17 +254,38 @@ type bucketKind int
 const (
 	bucketExisting bucketKind = iota
 	bucketFresh
-	bucketOverflow
+	bucketShared
 )
 
-func (c *Controller) resolveBucketLocked(id string, now time.Time, capacity float64) (*bucket, bucketKind) {
+const evictionScanLimit = 64
+
+func (c *Controller) resolveBucketLocked(id string, known bool, now time.Time, capacity float64) (*bucket, bucketKind) {
+	if !known {
+		return &c.unregistered, bucketShared
+	}
 	if b, ok := c.identities[id]; ok {
 		return b, bucketExisting
 	}
 	if len(c.identities) >= c.cfg.MaxTrackedIdentities {
-		return &c.overflow, bucketOverflow
+		c.evictFullBucketsLocked(now)
+	}
+	if len(c.identities) >= c.cfg.MaxTrackedIdentities {
+		return &c.overflow, bucketShared
 	}
 	return &bucket{tokens: capacity, last: now}, bucketFresh
+}
+
+func (c *Controller) evictFullBucketsLocked(now time.Time) {
+	scanned := 0
+	for id, b := range c.identities {
+		if scanned >= evictionScanLimit {
+			return
+		}
+		scanned++
+		if b.fullAt(now) {
+			delete(c.identities, id)
+		}
+	}
 }
 
 func (c *Controller) TrackedIdentities() int {

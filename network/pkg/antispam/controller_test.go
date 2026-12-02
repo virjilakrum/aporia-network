@@ -299,6 +299,51 @@ func TestMalformedStakeFractionCannotBypassLimits(t *testing.T) {
 	}
 }
 
+func TestUnregisteredIdentitiesShareOneBucket(t *testing.T) {
+	clk := newFakeClock()
+	cfg := DefaultConfig()
+	c := NewController(cfg, clk.now)
+
+	admitted := 0
+	for i := 0; i < 50; i++ {
+		req := Request{IdentityID: "fresh-key-" + strconv.Itoa(i), StakeFraction: 0, Known: false}
+		if c.Admit(req) == Admit {
+			admitted++
+		}
+	}
+	if admitted != int(cfg.BurstBase) {
+		t.Fatalf("unregistered keys must share one base bucket (burst=%d), got %d admits from 50 fresh keys", int(cfg.BurstBase), admitted)
+	}
+	if c.TrackedIdentities() != 0 {
+		t.Fatalf("unregistered keys must not be tracked individually, got %d tracked", c.TrackedIdentities())
+	}
+}
+
+func TestFullBucketsAreEvictedSoTrackingCannotBeCaptured(t *testing.T) {
+	clk := newFakeClock()
+	cfg := DefaultConfig()
+	cfg.MaxTrackedIdentities = 50
+	c := NewController(cfg, clk.now)
+
+	for i := 0; i < cfg.MaxTrackedIdentities; i++ {
+		admitN(c, Request{IdentityID: "sybil" + strconv.Itoa(i), StakeFraction: 0, Known: true}, 1)
+	}
+	if c.TrackedIdentities() != cfg.MaxTrackedIdentities {
+		t.Fatalf("expected the tracked set to be full, got %d", c.TrackedIdentities())
+	}
+
+	clk.advance(2 * time.Second)
+
+	staked := Request{IdentityID: "newcomer", StakeFraction: 1.0, Known: true}
+	admitted, _ := admitN(c, staked, int(cfg.BurstMax)+10)
+	if admitted != int(cfg.BurstMax) {
+		t.Fatalf("idle sybil buckets that refilled must be evicted so a staked newcomer gets its own bucket (burst=%d), got %d admits", int(cfg.BurstMax), admitted)
+	}
+	if c.TrackedIdentities() > cfg.MaxTrackedIdentities {
+		t.Fatalf("tracked identities must stay bounded at %d, got %d", cfg.MaxTrackedIdentities, c.TrackedIdentities())
+	}
+}
+
 func TestClockBackwardDoesNotMintTokens(t *testing.T) {
 	clk := newFakeClock()
 	cfg := DefaultConfig()
