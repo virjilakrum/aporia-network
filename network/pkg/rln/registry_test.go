@@ -11,7 +11,7 @@ import (
 )
 
 func testConfig() Config {
-	return Config{EpochHeights: 10, BlockCap: 4, Quotas: []uint32{3, 5}, MaxPending: 64, MaxBlocked: 64, MaxSlashed: 8}
+	return Config{EpochHeights: 10, BlockCap: 4, Quotas: []uint32{3, 5}, MaxPending: 64, MaxBlocked: 64}
 }
 
 func newTestRegistry(t *testing.T, cfg Config, nextHeight uint64) *Registry {
@@ -293,7 +293,7 @@ func TestBlacklistCoversPreviousCurrentAndNextEpoch(t *testing.T) {
 }
 
 func TestCommittedNullifiersStayWithinTwoEpochs(t *testing.T) {
-	cfg := Config{EpochHeights: 3, BlockCap: 4, Quotas: []uint32{8}, MaxPending: 8, MaxBlocked: 24, MaxSlashed: 4}
+	cfg := Config{EpochHeights: 3, BlockCap: 4, Quotas: []uint32{8}, MaxPending: 8, MaxBlocked: 24}
 	r := newTestRegistry(t, cfg, 0)
 	rng := rand.New(rand.NewSource(7))
 	bound := 2 * cfg.BlockCap * int(cfg.EpochHeights)
@@ -370,57 +370,84 @@ func TestCommitBlockRejectsInvalidBlocksWithoutSideEffects(t *testing.T) {
 }
 
 func TestSlashedMembersStayBlockedWhenTheBlacklistIsFull(t *testing.T) {
-	cfg := Config{EpochHeights: 10, BlockCap: 4, Quotas: []uint32{4}, MaxPending: 8, MaxBlocked: 12, MaxSlashed: 8}
+	cfg := Config{EpochHeights: 10, BlockCap: 4, Quotas: []uint32{4}, MaxPending: 16, MaxBlocked: 12}
 	r := newTestRegistry(t, cfg, 10)
 	rng := rand.New(rand.NewSource(9))
-	first, second := newMember(rng), newMember(rng)
+	members := []member{newMember(rng), newMember(rng), newMember(rng)}
 	var b budget
 
-	for i, m := range []member{first, second} {
+	for i, m := range members {
 		tx := uint64(10 * i)
-		if got, _ := r.Commit(m.signal(1, 0, 3, small(1), tx), b.take); got != Admitted {
+		if got, _ := r.Commit(m.signal(1, 0, 0, small(1), tx), b.take); got != Admitted {
 			t.Fatalf("member %d commit: got %v", i, got)
 		}
-		got, ev := r.Commit(m.signal(1, 0, 3, small(2), tx+1), b.take)
+		got, ev := r.Commit(m.signal(1, 0, 0, small(2), tx+1), b.take)
 		if got != DoubleSignal || ev == nil || ev.A0 != m.a0 {
 			t.Fatalf("member %d: evidence must not depend on blacklist room, got %v, %+v", i, got, ev)
 		}
 	}
-	if got := r.Stats(); got.Blocked != cfg.MaxBlocked || got.Slashed != 2 || got.Overflows != 1 {
-		t.Fatalf("the second blacklist cannot fit and must be counted, got %+v", got)
+	if got := r.Stats(); got.Blocked != cfg.MaxBlocked || got.Slashed != 3 || got.Overflows != 2 {
+		t.Fatalf("every slashed member must be recorded and each blacklist that cannot fit counted, got %+v", got)
 	}
 
-	replay := second.signal(1, 0, 3, small(2), 11)
+	last := members[2]
 	for i := 0; i < 20; i++ {
+		replay := last.signal(1, 0, 0, small(2), 21)
 		if got := r.Peek(replay); got != Blocked {
-			t.Fatalf("replay %d of a slashed double signal must stop at peek, got %v", i, got)
+			t.Fatalf("replay %d of a recorded double signal must stop at peek, got %v", i, got)
 		}
 		if got, ev := r.Commit(replay, b.take); got != Blocked || ev != nil {
 			t.Fatalf("replay %d must yield no second evidence, got %v, %+v", i, got, ev)
 		}
 	}
 
-	if got, _ := r.Commit(second.signal(1, 0, 1, small(1), 20), b.take); got != Admitted {
+	second := members[1]
+	if got, _ := r.Commit(second.signal(1, 0, 1, small(1), 30), b.take); got != Admitted {
 		t.Fatalf("an unlisted key of a slashed member is admitted once, got %v", got)
 	}
-	if got := r.Peek(second.signal(1, 0, 1, small(5), 21)); got != Blocked {
-		t.Fatalf("a conflict on any key of a slashed member must be blocked before verification, got %v", got)
+	if got := r.Peek(second.signal(1, 0, 1, small(5), 31)); got != Blocked {
+		t.Fatalf("a conflict on any key of a recorded member must be blocked before verification, got %v", got)
 	}
-	if got := r.Stats(); got.Slashed != 2 || got.Overflows != 1 || b.taken.Load() != 3 {
-		t.Fatalf("replays must record nothing more, got %+v, %d taken", got, b.taken.Load())
+	evidence, err := r.CommitBlock(10, []Signal{second.signal(1, 0, 1, small(3), 32)})
+	if err != nil || len(evidence) != 0 {
+		t.Fatalf("a committed conflict for a recorded member must yield no second evidence, got %+v, %v", evidence, err)
+	}
+	if got := r.Stats(); got.Slashed != 3 || got.Overflows != 2 || got.Pending != 3 {
+		t.Fatalf("replays and recorded conflicts must record nothing more, got %+v", got)
 	}
 
-	cfg.MaxSlashed = 1
-	tight := newTestRegistry(t, cfg, 10)
-	for i, m := range []member{first, second} {
-		tx := uint64(10 * i)
-		tight.Commit(m.signal(1, 0, 0, small(1), tx), b.take)
-		if _, ev := tight.Commit(m.signal(1, 0, 0, small(2), tx+1), b.take); ev == nil {
-			t.Fatalf("member %d: evidence must survive a full slashed set", i)
-		}
+	commitEmpty(t, r, 11, 30)
+	if got, _ := r.Commit(last.signal(2, 0, 3, small(1), 40), b.take); got != Admitted {
+		t.Fatalf("an unlisted tag e + 1 key is admitted once, got %v", got)
 	}
-	if got := tight.Stats(); got.Slashed != 1 || got.Overflows != 1 {
-		t.Fatalf("a full slashed set must be counted, got %+v", got)
+	if got := r.Peek(last.signal(2, 0, 3, small(6), 41)); got != Blocked {
+		t.Fatalf("the record must outlive the blacklist window and still block at epoch e + 2, got %v", got)
+	}
+	commitEmpty(t, r, 30, 40)
+	if got := r.Stats(); got.Slashed != 0 || got.Blocked != 0 {
+		t.Fatalf("the record and the blacklist must be dropped once tag e + 1 expires, got %+v", got)
+	}
+}
+
+func TestDoubleSignalIsEvidencedWithAFullPendingSet(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxPending = 1
+	r := newTestRegistry(t, cfg, 0)
+	rng := rand.New(rand.NewSource(16))
+	m := newMember(rng)
+	var b budget
+	if got, _ := r.Commit(m.signal(0, 0, 0, small(1), 1), b.take); got != Admitted {
+		t.Fatalf("commit: got %v", got)
+	}
+	conflicting := m.signal(0, 0, 0, small(2), 2)
+	if got := r.Peek(conflicting); got != DoubleSignal {
+		t.Fatalf("a full pending set must not hide a double signal at peek, got %v", got)
+	}
+	if got, ev := r.Commit(conflicting, b.take); got != DoubleSignal || ev == nil || ev.A0 != m.a0 {
+		t.Fatalf("evidence must not depend on pending room, got %v, %+v", got, ev)
+	}
+	if got := r.Peek(newMember(rng).signal(0, 0, 0, small(1), 3)); got != PendingFull {
+		t.Fatalf("a fresh signal must still see the full pending set, got %v", got)
 	}
 }
 
@@ -435,7 +462,6 @@ func TestNewRegistryRejectsUnsafeConfigs(t *testing.T) {
 		"no tiers":                    func(c *Config) { c.Quotas = nil },
 		"zero quota":                  func(c *Config) { c.Quotas = []uint32{0} },
 		"quota above the maximum":     func(c *Config) { c.Quotas = []uint32{MaxQuota + 1}; c.MaxBlocked = 3 * (MaxQuota + 1) },
-		"no slashed room":             func(c *Config) { c.MaxSlashed = 0 },
 		"huge quota":                  func(c *Config) { c.Quotas = []uint32{math.MaxUint32}; c.MaxBlocked = math.MaxInt },
 		"no pending room":             func(c *Config) { c.MaxPending = 0 },
 		"blacklist smaller than 3k_t": func(c *Config) { c.MaxBlocked = 3*5 - 1 },
@@ -577,7 +603,7 @@ func TestExpiredPendingEntriesAreReleased(t *testing.T) {
 }
 
 func TestConcurrentRegistryUseIsRaceFree(t *testing.T) {
-	cfg := Config{EpochHeights: 4, BlockCap: 2, Quotas: []uint32{4}, MaxPending: 16, MaxBlocked: 4096, MaxSlashed: 64}
+	cfg := Config{EpochHeights: 4, BlockCap: 2, Quotas: []uint32{4}, MaxPending: 16, MaxBlocked: 4096}
 	r := newTestRegistry(t, cfg, 0)
 	rng := rand.New(rand.NewSource(14))
 	members := make([]member, 6)

@@ -26,6 +26,7 @@ func shareConfig() Config {
 	cfg.Registration = Share{Rate: 1, Burst: 4, Reserved: 1}
 	cfg.Withdrawal = Share{Rate: 1, Burst: 4, Reserved: 1}
 	cfg.ClaimsAndStaking = Share{Rate: 1, Burst: 4, Reserved: 1}
+	cfg.Conflicts = Share{Rate: 1, Burst: 4, Reserved: 0.5}
 	return cfg
 }
 
@@ -51,7 +52,7 @@ func fieldElement(t *testing.T, n int64) rln.Element {
 
 func testRegistry(t *testing.T) *rln.Registry {
 	t.Helper()
-	r, err := rln.NewRegistry(rln.Config{EpochHeights: 10, BlockCap: 4, Quotas: []uint32{3, 3, 3}, MaxPending: 16, MaxBlocked: 64, MaxSlashed: 8}, 0)
+	r, err := rln.NewRegistry(rln.Config{EpochHeights: 10, BlockCap: 4, Quotas: []uint32{3, 3, 3}, MaxPending: 16, MaxBlocked: 64}, 0)
 	if err != nil {
 		t.Fatalf("registry: %v", err)
 	}
@@ -209,6 +210,52 @@ func TestReservedKindsStillDrawThePerAccountBucket(t *testing.T) {
 	}
 	if c.TrackedIdentities() != 2 {
 		t.Fatalf("both registering accounts must be tracked, got %d", c.TrackedIdentities())
+	}
+}
+
+func TestReservedKindsAreHeldToTheirReservedFractionUnderTrip(t *testing.T) {
+	clk := newFakeClock()
+	cfg := shareConfig()
+	cfg.Registration = Share{Rate: 1, Burst: 8, Reserved: 0.25}
+	c := NewController(cfg, clk.now)
+	c.UpdateMempoolDepth(cfg.MempoolHiWater)
+	if admitted, reject := admitN(c, Request{IdentityID: "joiner", Known: true, Kind: KindRegistration}, 8); admitted != 2 || reject != RejectBreakerTripped {
+		t.Fatalf("a tripped breaker must hold registrations to their reserved quarter (2 of 8), got %d, last %v", admitted, reject)
+	}
+}
+
+func TestConflictVerificationHasItsOwnBudget(t *testing.T) {
+	clk := newFakeClock()
+	cfg := shareConfig()
+	c := NewController(cfg, clk.now)
+
+	takeN(c, ShieldedRequest{Tier: 1}, 20)
+	conflicts := 0
+	for i := 0; i < 20; i++ {
+		if c.TakeConflict() == Admit {
+			conflicts++
+		}
+	}
+	if conflicts != 4 {
+		t.Fatalf("conflict verification must have its own share (burst 4) untouched by an exhausted tier, got %d", conflicts)
+	}
+	if d := c.TakeConflict(); d != RejectShareFull {
+		t.Fatalf("an empty conflict share must refuse further verification, got %v", d)
+	}
+	if admitted, _ := takeN(c, ShieldedRequest{Tier: 0}, 20); admitted != 8 {
+		t.Fatalf("an exhausted conflict share must not touch the tiers, got %d", admitted)
+	}
+
+	clk.advance(10 * time.Second)
+	c.UpdateMempoolDepth(cfg.MempoolHiWater)
+	conflicts = 0
+	for i := 0; i < 20; i++ {
+		if c.TakeConflict() == Admit {
+			conflicts++
+		}
+	}
+	if conflicts != 2 {
+		t.Fatalf("a tripped breaker must hold conflict verification to its reserved half (2 of 4), got %d", conflicts)
 	}
 }
 
@@ -374,7 +421,7 @@ func TestConcurrentShieldedAdmissionIsRaceFree(t *testing.T) {
 			rng := rand.New(rand.NewSource(int64(g)))
 			for i := 0; i < 300; i++ {
 				req := ShieldedRequest{Tier: rng.Intn(4) - 1, Withdrawal: rng.Intn(5) == 0}
-				switch rng.Intn(6) {
+				switch rng.Intn(7) {
 				case 0:
 					c.CheckShielded(req)
 				case 1:
@@ -385,6 +432,8 @@ func TestConcurrentShieldedAdmissionIsRaceFree(t *testing.T) {
 					c.UpdateMempoolDepth(rng.Intn(10000))
 				case 4:
 					c.SetRegistryAvailable(rng.Intn(2) == 0)
+				case 5:
+					c.TakeConflict()
 				default:
 					s := rln.Signal{Epoch: 0, Tier: rng.Intn(3), Nullifier: elements[rng.Intn(64)], X: elements[1+rng.Intn(64)], Tx: rln.TxHash{byte(g), byte(i), byte(i >> 8)}}
 					reg.Commit(s, func() bool { return c.TakeShielded(ShieldedRequest{Tier: s.Tier}) == Admit })

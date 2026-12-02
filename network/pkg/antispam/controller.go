@@ -58,6 +58,7 @@ type Config struct {
 	Registration     Share
 	Withdrawal       Share
 	ClaimsAndStaking Share
+	Conflicts        Share
 }
 
 type Share struct {
@@ -88,6 +89,7 @@ func DefaultConfig() Config {
 		Registration:     Share{Rate: 20, Burst: 80, Reserved: 1},
 		Withdrawal:       Share{Rate: 100, Burst: 400, Reserved: 1},
 		ClaimsAndStaking: Share{Rate: 20, Burst: 80, Reserved: 1},
+		Conflicts:        Share{Rate: 10, Burst: 40, Reserved: 1},
 	}
 }
 
@@ -105,6 +107,7 @@ func (cfg Config) normalized() Config {
 	cfg.Registration = cfg.Registration.normalized()
 	cfg.Withdrawal = cfg.Withdrawal.normalized()
 	cfg.ClaimsAndStaking = cfg.ClaimsAndStaking.normalized()
+	cfg.Conflicts = cfg.Conflicts.normalized()
 	return cfg
 }
 
@@ -215,6 +218,7 @@ type Controller struct {
 	registration     shareBucket
 	withdrawal       shareBucket
 	claimsAndStaking shareBucket
+	conflicts        shareBucket
 }
 
 func NewController(cfg Config, clock func() time.Time) *Controller {
@@ -239,6 +243,7 @@ func NewController(cfg Config, clock func() time.Time) *Controller {
 		registration:      newShareBucket(cfg.Registration, now),
 		withdrawal:        newShareBucket(cfg.Withdrawal, now),
 		claimsAndStaking:  newShareBucket(cfg.ClaimsAndStaking, now),
+		conflicts:         newShareBucket(cfg.Conflicts, now),
 	}
 }
 
@@ -379,6 +384,12 @@ func (c *Controller) CheckShielded(req ShieldedRequest) Decision {
 
 func (c *Controller) TakeShielded(req ShieldedRequest) Decision {
 	return c.shielded(req, true)
+}
+
+func (c *Controller) TakeConflict() Decision {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.conflicts.draw(c.clock(), c.tripped, true)
 }
 
 func (c *Controller) shielded(req ShieldedRequest, consume bool) Decision {

@@ -79,7 +79,6 @@ type Config struct {
 	Quotas       []uint32
 	MaxPending   int
 	MaxBlocked   int
-	MaxSlashed   int
 }
 
 var (
@@ -128,7 +127,7 @@ type Registry struct {
 }
 
 func NewRegistry(cfg Config, nextHeight uint64) (*Registry, error) {
-	if cfg.EpochHeights == 0 || cfg.BlockCap < 1 || cfg.MaxPending < 1 || cfg.MaxSlashed < 1 || len(cfg.Quotas) == 0 {
+	if cfg.EpochHeights == 0 || cfg.BlockCap < 1 || cfg.MaxPending < 1 || len(cfg.Quotas) == 0 {
 		return nil, ErrConfig
 	}
 	for _, quota := range cfg.Quotas {
@@ -384,15 +383,12 @@ func (r *Registry) slashLocked(s Signal, prior entry) *Evidence {
 	if !containsKey(nullifiers, bad) {
 		return nil
 	}
-	recorded := len(r.slashed) < r.cfg.MaxSlashed
-	if recorded {
-		r.slashed[a0] = r.epoch
-	}
+	r.slashed[a0] = r.epoch
 	listed := r.blockLocked(bad)
 	for _, k := range nullifiers {
 		listed = listed && r.blockLocked(k)
 	}
-	if !recorded || !listed {
+	if !listed {
 		r.overflows++
 	}
 	return &Evidence{Epoch: s.Epoch, Tier: s.Tier, Nullifier: s.Nullifier, A0: a0, Txs: [2]TxHash{prior.tx, s.Tx}}
