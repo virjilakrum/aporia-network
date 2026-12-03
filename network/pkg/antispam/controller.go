@@ -13,6 +13,8 @@ const (
 	RejectRateLimited
 	RejectGlobalFull
 	RejectBreakerTripped
+	RejectShareFull
+	RejectUnknownShare
 )
 
 func (d Decision) String() string {
@@ -25,6 +27,10 @@ func (d Decision) String() string {
 		return "reject_global_full"
 	case RejectBreakerTripped:
 		return "reject_breaker_tripped"
+	case RejectShareFull:
+		return "reject_share_full"
+	case RejectUnknownShare:
+		return "reject_unknown_share"
 	default:
 		return "unknown"
 	}
@@ -47,6 +53,19 @@ type Config struct {
 	TripMinStakeFraction float64
 
 	MaxTrackedIdentities int
+
+	Tiers        []Share
+	Registration Share
+	Withdrawal   Share
+	Claims       Share
+	Staking      Share
+	Conflicts    Share
+}
+
+type Share struct {
+	Rate     float64
+	Burst    float64
+	Reserved float64
 }
 
 func DefaultConfig() Config {
@@ -63,6 +82,16 @@ func DefaultConfig() Config {
 		MempoolLoWater:       6000,
 		TripMinStakeFraction: 0.001,
 		MaxTrackedIdentities: 100000,
+		Tiers: []Share{
+			{Rate: 400, Burst: 1600, Reserved: 1},
+			{Rate: 300, Burst: 1200, Reserved: 0.25},
+			{Rate: 200, Burst: 800, Reserved: 0.25},
+		},
+		Registration: Share{Rate: 20, Burst: 80, Reserved: 1},
+		Withdrawal:   Share{Rate: 100, Burst: 400, Reserved: 1},
+		Claims:       Share{Rate: 20, Burst: 80, Reserved: 1},
+		Staking:      Share{Rate: 20, Burst: 80, Reserved: 1},
+		Conflicts:    Share{Rate: 10, Burst: 40, Reserved: 1},
 	}
 }
 
@@ -73,13 +102,48 @@ func (cfg Config) normalized() Config {
 	if cfg.MempoolLoWater > cfg.MempoolHiWater {
 		cfg.MempoolLoWater = cfg.MempoolHiWater
 	}
+	cfg.Tiers = append([]Share(nil), cfg.Tiers...)
+	for i := range cfg.Tiers {
+		cfg.Tiers[i] = cfg.Tiers[i].normalized()
+	}
+	cfg.Registration = cfg.Registration.normalized()
+	cfg.Withdrawal = cfg.Withdrawal.normalized()
+	cfg.Claims = cfg.Claims.normalized()
+	cfg.Staking = cfg.Staking.normalized()
+	cfg.Conflicts = cfg.Conflicts.normalized()
 	return cfg
 }
+
+func (s Share) normalized() Share {
+	return Share{Rate: finiteNonNegative(s.Rate), Burst: finiteNonNegative(s.Burst), Reserved: sanitizeFraction(s.Reserved)}
+}
+
+func finiteNonNegative(x float64) float64 {
+	if math.IsNaN(x) || math.IsInf(x, 0) || x < 0 {
+		return 0
+	}
+	return x
+}
+
+type Kind int
+
+const (
+	KindGeneral Kind = iota
+	KindRegistration
+	KindClaim
+	KindStaking
+)
 
 type Request struct {
 	IdentityID    string
 	StakeFraction float64
 	Known         bool
+	Kind          Kind
+}
+
+type ShieldedRequest struct {
+	Tier       int
+	Withdrawal bool
 }
 
 type bucket struct {
@@ -103,6 +167,35 @@ func (b *bucket) refill(now time.Time, rate, capacity float64) {
 	b.capacity = capacity
 }
 
+type shareBucket struct {
+	cfg Share
+	b   bucket
+}
+
+func newShareBucket(cfg Share, now time.Time) shareBucket {
+	return shareBucket{cfg: cfg, b: bucket{tokens: cfg.Burst, last: now}}
+}
+
+func (s *shareBucket) draw(now time.Time, tripped, consume bool) Decision {
+	rate, capacity := s.cfg.Rate, s.cfg.Burst
+	if tripped {
+		rate *= s.cfg.Reserved
+		capacity *= s.cfg.Reserved
+	}
+	s.b.refill(now, rate, capacity)
+	switch {
+	case s.b.tokens >= 1:
+		if consume {
+			s.b.tokens--
+		}
+		return Admit
+	case tripped:
+		return RejectBreakerTripped
+	default:
+		return RejectShareFull
+	}
+}
+
 func (b *bucket) fullAt(now time.Time) bool {
 	elapsed := now.Sub(b.last).Seconds()
 	if elapsed < 0 {
@@ -123,6 +216,13 @@ type Controller struct {
 	mempoolDepth      int
 	tripped           bool
 	registryAvailable bool
+
+	tiers        []shareBucket
+	registration shareBucket
+	withdrawal   shareBucket
+	claims       shareBucket
+	staking      shareBucket
+	conflicts    shareBucket
 }
 
 func NewController(cfg Config, clock func() time.Time) *Controller {
@@ -131,6 +231,10 @@ func NewController(cfg Config, clock func() time.Time) *Controller {
 	}
 	cfg = cfg.normalized()
 	now := clock()
+	tiers := make([]shareBucket, len(cfg.Tiers))
+	for i, share := range cfg.Tiers {
+		tiers[i] = newShareBucket(share, now)
+	}
 	return &Controller{
 		cfg:               cfg,
 		clock:             clock,
@@ -139,6 +243,12 @@ func NewController(cfg Config, clock func() time.Time) *Controller {
 		unregistered:      bucket{tokens: cfg.BurstBase, last: now},
 		global:            bucket{tokens: cfg.GlobalBurst, last: now},
 		registryAvailable: true,
+		tiers:             tiers,
+		registration:      newShareBucket(cfg.Registration, now),
+		withdrawal:        newShareBucket(cfg.Withdrawal, now),
+		claims:            newShareBucket(cfg.Claims, now),
+		staking:           newShareBucket(cfg.Staking, now),
+		conflicts:         newShareBucket(cfg.Conflicts, now),
 	}
 }
 
@@ -216,8 +326,13 @@ func (c *Controller) Admit(req Request) Decision {
 	now := c.clock()
 	req.StakeFraction = sanitizeFraction(req.StakeFraction)
 
+	share, ok := c.kindShareLocked(req.Kind)
+	if !ok {
+		return RejectUnknownShare
+	}
 	if c.tripped {
-		if !c.registryAvailable || !req.Known || req.StakeFraction < c.cfg.TripMinStakeFraction {
+		authenticated := c.registryAvailable && req.Known
+		if !authenticated || (share == nil && req.StakeFraction < c.cfg.TripMinStakeFraction) {
 			return RejectBreakerTripped
 		}
 	}
@@ -236,17 +351,65 @@ func (c *Controller) Admit(req Request) Decision {
 		return RejectRateLimited
 	}
 
-	c.global.refill(now, c.cfg.GlobalRate, c.cfg.GlobalBurst)
-	if c.global.tokens < 1 {
-		return RejectGlobalFull
+	if share != nil {
+		if d := share.draw(now, c.tripped, true); d != Admit {
+			return d
+		}
+	} else {
+		c.global.refill(now, c.cfg.GlobalRate, c.cfg.GlobalBurst)
+		if c.global.tokens < 1 {
+			return RejectGlobalFull
+		}
+		c.global.tokens -= 1
 	}
 
 	b.tokens -= 1
-	c.global.tokens -= 1
 	if kind == bucketFresh {
 		c.identities[req.IdentityID] = b
 	}
 	return Admit
+}
+
+func (c *Controller) kindShareLocked(k Kind) (*shareBucket, bool) {
+	switch k {
+	case KindGeneral:
+		return nil, true
+	case KindRegistration:
+		return &c.registration, true
+	case KindClaim:
+		return &c.claims, true
+	case KindStaking:
+		return &c.staking, true
+	default:
+		return nil, false
+	}
+}
+
+func (c *Controller) CheckShielded(req ShieldedRequest) Decision {
+	return c.shielded(req, false)
+}
+
+func (c *Controller) TakeShielded(req ShieldedRequest) Decision {
+	return c.shielded(req, true)
+}
+
+func (c *Controller) TakeConflict() Decision {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.conflicts.draw(c.clock(), c.tripped, true)
+}
+
+func (c *Controller) shielded(req ShieldedRequest, consume bool) Decision {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	share := &c.withdrawal
+	if !req.Withdrawal {
+		if req.Tier < 0 || req.Tier >= len(c.tiers) {
+			return RejectUnknownShare
+		}
+		share = &c.tiers[req.Tier]
+	}
+	return share.draw(c.clock(), c.tripped, consume)
 }
 
 type bucketKind int

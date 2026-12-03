@@ -26,8 +26,9 @@ The rate limiting idea builds on RLN (rate limiting nullifiers), which Status Ne
 | Path | What it is | State |
 |---|---|---|
 | [docs/THEORY.md](docs/THEORY.md) | Protocol specification (v2) | Current |
-| [network/pkg/antispam](network/pkg/antispam) | Admission controller: global token bucket, circuit breaker, fail closed fallback, per account buckets with eviction, shared bucket for unauthenticated requests | Implemented and tested |
-| [network](network) | Go node prototype (libp2p, API, mempool); the submission path does not use the admission controller yet | Builds; most logic not implemented |
+| [network/pkg/antispam](network/pkg/antispam) | Admission controller: token bucket shares for general transparent traffic, each shielded tier, registrations, withdrawals, claims, staking and conflict verification; circuit breaker that holds shares to reserved fractions; fail closed fallback; per account buckets with eviction; shared bucket for unauthenticated requests | Implemented and tested |
+| [network/pkg/rln](network/pkg/rln) | Node side of RLN admission: share recovery, tagged Poseidon nullifiers, and the epoch registry with atomic commit, recheck, blacklist and slashing evidence; proof verification is an input | Implemented and tested |
+| [network](network) | Go node prototype (libp2p, API, mempool); the submission path does not use the admission controller or the RLN registry yet | Builds; most logic not implemented |
 | [core](core) | Rust prototype from 2024: state, crypto primitives, a dormant consensus prototype, and a placeholder XOR cipher that must not be used | Builds and tests; not part of the v2 design |
 | [tools](tools) | Benchmark script and empty integration test stubs | Stubs |
 
@@ -38,14 +39,14 @@ cd core && cargo test
 ```
 
 ```bash
-cd network && go test ./pkg/antispam/
+cd network && go test -race ./pkg/antispam/ ./pkg/rln/
 ```
 
 Where tests may bind local ports, `go test ./...` in `network` currently fails 32 tests: 8 in `pkg/api`, 10 in `pkg/mempool` and 14 in `pkg/p2p`. They exercise logic that is missing or does not match the tests yet, and are left failing rather than faked.
 
 ## Next steps
 
-1. A reference implementation of the new core: the RLN registry and slashing, the shielded lane in the admission controller, and the spend and membership circuits.
+1. A reference implementation of the new core. The RLN registry and the shielded lane of the admission controller are implemented (section 14 of the specification); next are the spend and membership circuits, proof verification, and wiring admission into CometBFT CheckTx.
 2. Measurements against Zcash and Nano, following section 12 of the specification: proving time on a phone, transaction size, verification throughput, and spam and invalid proof floods.
 3. A paper.
 
