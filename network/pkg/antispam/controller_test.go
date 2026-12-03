@@ -2,6 +2,7 @@ package antispam
 
 import (
 	"math"
+	"reflect"
 	"strconv"
 	"sync"
 	"testing"
@@ -355,5 +356,59 @@ func TestClockBackwardDoesNotMintTokens(t *testing.T) {
 	clk.t = clk.t.Add(-10 * time.Second)
 	if d := c.Admit(req); d != RejectRateLimited {
 		t.Fatalf("a backward clock must not refill tokens, got %v", d)
+	}
+}
+
+func probeAdmits(cfg Config) int {
+	clk := newFakeClock()
+	c := NewController(cfg, clk.now)
+	admitted := 0
+	for step := 0; step < 20; step++ {
+		if step == 10 {
+			c.UpdateMempoolDepth(cfg.MempoolHiWater)
+		}
+		for k, kind := range []Kind{KindGeneral, KindRegistration} {
+			account := strconv.Itoa(k)
+			reqs := []Request{
+				{IdentityID: "a" + account, StakeFraction: 0, Known: true, Kind: kind},
+				{IdentityID: "b" + account, StakeFraction: 0.5, Known: true, Kind: kind},
+				{IdentityID: "c" + account, StakeFraction: 1, Known: true, Kind: kind},
+				{IdentityID: "anon", Kind: kind},
+			}
+			for _, req := range reqs {
+				n, _ := admitN(c, req, 10)
+				admitted += n
+			}
+		}
+		clk.advance(time.Second)
+	}
+	return admitted
+}
+
+func TestGeneralConfigCannotFailOpen(t *testing.T) {
+	fields := []string{"RateBase", "RateMax", "RateStakeCoeff", "BurstBase", "BurstMax", "BurstStakeCoeff", "GlobalRate", "GlobalBurst", "TripMinStakeFraction"}
+	with := func(names []string, v float64) Config {
+		cfg := DefaultConfig()
+		cfg.GlobalRate, cfg.GlobalBurst = 1, 5
+		cfg.Registration = Share{Rate: 1000, Burst: 1000, Reserved: 1}
+		for _, name := range names {
+			reflect.ValueOf(&cfg).Elem().FieldByName(name).SetFloat(v)
+		}
+		return cfg
+	}
+	if probeAdmits(with(nil, 0)) == 0 {
+		t.Fatalf("the probe must admit requests under a valid config")
+	}
+	groups := [][]string{fields}
+	for _, name := range fields {
+		groups = append(groups, []string{name})
+	}
+	for _, names := range groups {
+		limit := probeAdmits(with(names, 0))
+		for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -1} {
+			if got := probeAdmits(with(names, bad)); got > limit {
+				t.Fatalf("%v set to %v must admit nothing beyond the same fields at zero (%d), got %d", names, bad, limit, got)
+			}
+		}
 	}
 }

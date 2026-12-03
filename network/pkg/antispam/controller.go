@@ -102,6 +102,15 @@ func (cfg Config) normalized() Config {
 	if cfg.MempoolLoWater > cfg.MempoolHiWater {
 		cfg.MempoolLoWater = cfg.MempoolHiWater
 	}
+	cfg.RateBase = finiteNonNegative(cfg.RateBase)
+	cfg.RateMax = finiteNonNegative(cfg.RateMax)
+	cfg.RateStakeCoeff = finiteNonNegative(cfg.RateStakeCoeff)
+	cfg.BurstBase = finiteNonNegative(cfg.BurstBase)
+	cfg.BurstMax = finiteNonNegative(cfg.BurstMax)
+	cfg.BurstStakeCoeff = finiteNonNegative(cfg.BurstStakeCoeff)
+	cfg.GlobalRate = finiteNonNegative(cfg.GlobalRate)
+	cfg.GlobalBurst = finiteNonNegative(cfg.GlobalBurst)
+	cfg.TripMinStakeFraction = sanitizeFraction(cfg.TripMinStakeFraction)
 	cfg.Tiers = append([]Share(nil), cfg.Tiers...)
 	for i := range cfg.Tiers {
 		cfg.Tiers[i] = cfg.Tiers[i].normalized()
